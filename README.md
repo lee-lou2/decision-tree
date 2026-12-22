@@ -77,7 +77,7 @@ Read `abstained`, then the first item and its role:
 | field | meaning |
 |---|---|
 | `abstained: true` | nothing here answers — say "I don't know"; every item is a `reference` |
-| `items[0]` | the answer when `abstained` is false (and `items[1]`, when the request asks two things and both are `recommended`). The order is the verdict: do not sort by `score` |
+| `items[0]` | the answer when `abstained` is false (and `items[1]`, when the request asks two things and both are `recommended`). The order is the verdict; neither `score` nor `role` rises down the list |
 | `items[].role` | `recommended`: send it as it is · `alternative`: useful, check first · `reference`: related |
 | `items[].score` | 0 to 1: how surely that item, sent as it is, answers |
 | `leaf_id: null` | outside the tree: the route refused and no item answers (`abstained` is true) |

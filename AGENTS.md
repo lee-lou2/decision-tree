@@ -168,10 +168,13 @@ The route is **one decision-model choice** (`flat_route`):
 - **A search about to hold looks once more** (`look_again`). The decision model picks straight
   from the questions filed in scope, whatever their node or words; what it finds is ranked and
   settled like the rest, against a higher line (`RETRY_LINE`, 0.65).
-- **`score` and `role` say how surely an item answers, not where it stands.** `score` is 0 to 1
-  for every item: the second look's reading of that one answer, or the first pass's for an
-  item the second look did not read. `abstained` is its own verdict; no line on `score`
-  reproduces it. The first item of an answered search is never a `reference`.
+- **`score` and `role` say how surely an item answers.** `score` is 0 to 1 for every item: the
+  second look's reading of that one answer, or the first pass's for an item the second look did
+  not read. `abstained` is its own verdict; no line on `score` reproduces it. The first item of an
+  answered search is never a `reference`.
+- **Neither rises down the list** (`level`). The order is the verdict and the readings do not
+  always follow it, but clients sort by both: each row is held to the one ahead of it, so that a
+  sorted list is the same list.
 - **A doubtful filing is compared by what the nodes hold** (`file_compare`). Twin nodes carry
   near-identical descriptions; what tells them apart is the items inside. The eight likeliest
   nodes and those of the eight closest items each show the six items they hold that are
@@ -438,9 +441,8 @@ Verified against the current code. Do not assume the rest of this document hides
 
 ## Common mistakes
 
-1. Answering from `items[0]` without reading `abstained` and its `role`, or sorting the items by
-   `score`: the order is the verdict. An item's `category_id` need not be `leaf_id`: the pool
-   reaches past the routed subtree.
+1. Answering from `items[0]` without reading `abstained` and its `role`. An item's `category_id`
+   need not be `leaf_id`: the pool reaches past the routed subtree.
 2. Reading `evaluator: "unconfigured"` as an upstream outage. It means no decision API key is saved,
    and `/api/run` will return 400 until one is.
 3. Treating `ingest` as a save. The default is a draft. Passing `item_id` files the row where

@@ -113,8 +113,8 @@ Combined text must be 1–8000 characters.
 ```
 
 Read `abstained` first. When it is false **the first item is the answer** and its `role` says
-how to use it. Items come in the order the server settled on: a lower one can carry a higher
-`score`, so do not sort them again.
+how to use it. Items come in the order the server settled on, and neither `score` nor `role` rises
+down the list, so sorting by either leaves the answer first.
 
 A request that asks two things gets both answers when both are filed: the first two items answer
 one each, so send every leading `recommended` item, not only the first. When only one of them is
@@ -124,7 +124,7 @@ Whether a request asks two things is the model's reading, not a guarantee.
 | field | meaning |
 |---|---|
 | `abstained` | `true`: no item answers. Every item is then a `reference`; do not answer from them. It is a verdict of its own on the best item, not a line on `score`: no cut on `score` gives the same result |
-| `score` | 0 to 1: how surely this item, sent as it is, answers the request. For the items the second look read (below) it is that look's reading, for the rest the first pass's, `relevance * 0.7 + (directness / 2) * 0.3` |
+| `score` | 0 to 1: how surely this item, sent as it is, answers the request. For the items the second look read (below) it is that look's reading, for the rest the first pass's, `relevance * 0.7 + (directness / 2) * 0.3`. Never above the item ahead of it |
 | `role: recommended` | Send it as it is. The second look read it at 0.80 or more, or it won the first pass by a clear margin |
 | `role: alternative` | Useful, check before sending. A `score` of 0.55 or more. An answer is never less than this; an item the second look did not read, or an answer to only one of the things asked, is never more |
 | `role: reference` | Related, not an answer |

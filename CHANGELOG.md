@@ -30,7 +30,8 @@ judged by a second model, runs compared in pairs. Searches answered right 91.8% 
 - **`score`, `role` and `abstained` have one meaning each.** `score` is 0 to 1 for every item: how
   surely it answers, sent as it is. `role` follows it, and an answered search never leads with a
   `reference`. `abstained` is a verdict of its own; no line on `score` reproduces it. The first
-  item is the answer, so clients must not sort by `score`; the bundled UI did.
+  item is the answer, and neither `score` nor `role` rises down the list, so a client that sorts by
+  them keeps it first.
 - An unsure route also ranks the items of its **four** next-best nodes (was two): 94.3% → 94.8%.
 - A search lands on the node its answer is filed under when the route was unsure, not only when it
   had refused. Right node on the 1,902-node benchmark 87.8% → 93.1%.

@@ -303,6 +303,7 @@ pub async fn execute(
             look,
         } = looker.verdict(ranked, walkable).await;
         items.truncate(request.limit);
+        level(&mut items);
         // An answered search lands where its answer is filed when the route was
         // not sure of its pick, and when it said "outside the tree": the item
         // contradicts it. The trace keeps what the route itself decided. (An
@@ -2603,6 +2604,28 @@ fn settled_role(answers: f64) -> &'static str {
     }
 }
 
+/// Holds every row to the one ahead of it, so that neither `score` nor `role`
+/// rises down the list. The order is the verdict, and clients sort what they get
+/// by both: the list came in `score` order until 0.11. Now that leaves it as it is.
+///
+/// Of 218 answered requests to a private tree, a client that sorts put an item
+/// that does not answer first 33 times without this and 14 with it.
+fn level(items: &mut [RankedItem]) {
+    let place = |role: &str| match role {
+        "recommended" => 2,
+        "alternative" => 1,
+        _ => 0,
+    };
+    for index in 1..items.len() {
+        let (ahead, rest) = items.split_at_mut(index);
+        let (ahead, row) = (&ahead[index - 1], &mut rest[0]);
+        row.score = row.score.min(ahead.score);
+        if place(&row.role) > place(&ahead.role) {
+            row.role = ahead.role.clone();
+        }
+    }
+}
+
 /// What an item filed on `category` gains in the choice (see
 /// [`OVERVIEW_BONUS`]). `landed` is the route's node and everything below it.
 fn overview_bonus(broad: f64, landed: &[String], category: &str) -> f64 {
@@ -4647,6 +4670,38 @@ mod tests {
         let items = result["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["item"]["question"], "통관 지연", "{result}");
+    }
+
+    #[tokio::test]
+    async fn neither_score_nor_role_rises_down_the_list() {
+        // The choice prefers the item whose own answer reads less sure: a client
+        // that sorts by role and score still finds it first.
+        let (_dir, state) = fixture_state();
+        state
+            .store
+            .upsert("orders_tracking", "통관 지연", "답", "qa", None, None, true)
+            .unwrap();
+        script(&state, &["orders_tracking", "B", "ans_A=0.95", "ans_B=0.7"]);
+        let result = execute(state, run_req("해외 배송이 통관에서 멈췄어요"), None)
+            .await
+            .unwrap();
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items[0]["item"]["question"], "통관 지연", "{result}");
+        for item in &items[..2] {
+            assert_eq!(item["score"], 0.7, "{result}");
+            assert_eq!(item["role"], "alternative", "{result}");
+        }
+        // Only what stands below something weaker is held to it.
+        let mut rows = vec![row("1", 0.9, 1.8), row("2", 0.5, 1.0), row("3", 0.9, 1.8)];
+        rows[0].role = "recommended".into();
+        rows[1].role = "reference".into();
+        rows[2].role = "alternative".into();
+        level(&mut rows);
+        let shown: Vec<(f64, &str)> = rows.iter().map(|r| (r.score, r.role.as_str())).collect();
+        assert_eq!(
+            shown,
+            [(0.9, "recommended"), (0.5, "reference"), (0.5, "reference")]
+        );
     }
 
     #[tokio::test]

@@ -354,11 +354,11 @@
               "alternative",
               "reference"
             ],
-            "description": "recommended: send it as it is (the second look read it at 0.80 or more, or it won the first pass by a clear margin). alternative: useful, check before sending (0.55 or more; an answer is never less than this; an item the second look did not read, or an answer to only one of the things asked, is never more). reference: related, not an answer."
+            "description": "recommended: send it as it is (the second look read it at 0.80 or more, or it won the first pass by a clear margin). alternative: useful, check before sending (0.55 or more; an answer is never less than this; an item the second look did not read, or an answer to only one of the things asked, is never more). reference: related, not an answer. Never above the role of the item ahead."
           },
           "score": {
             "type": "number",
-            "description": "0 to 1: how surely this item, sent as it is, answers the request. The second look's reading for the items it read, else the first pass's (relevance * 0.7 + directness / 2 * 0.3). Not the sort key: a lower item can carry a higher score."
+            "description": "0 to 1: how surely this item, sent as it is, answers the request. The second look's reading for the items it read, else the first pass's (relevance * 0.7 + directness / 2 * 0.3). Never above the item ahead of it."
           },
           "item": {
             "$ref": "#/components/schemas/Item"
@@ -377,7 +377,7 @@
             "items": {
               "$ref": "#/components/schemas/RankedItem"
             },
-            "description": "In the order the server settled on. When abstained is false the first item is the answer (to a request that asks two things the first two answer one each); do not sort again."
+            "description": "In the order the server settled on. When abstained is false the first item is the answer (to a request that asks two things the first two answer one each). Neither score nor role rises down the list."
           },
           "leaf_id": {
             "type": [

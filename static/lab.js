@@ -520,7 +520,7 @@ function resultCard(r, extraClass = "") {
   </article>`;
 }
 function showSearchResults(e) {
-  // In the server's order: the first item is the answer, whatever the scores say.
+  // In the server's order: the first item is the answer.
   const results = e.items || e.results || [];
   setPanelOpen(true);
   $("panelTitle").textContent = "Results";
