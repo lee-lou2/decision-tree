@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.12.0
+
+Every change was measured on the same development sets: 3,643 searches (2,558 on the 1,902-node
+benchmark, 479 on a private tree, 303 golden, 303 golden `sparse`) and 1,255 filings, answers
+judged by a second model, runs compared in pairs. Searches answered right 91.8% → 95.8%, Q&As filed right
+94.5% → 97.3%, with no LLM.
+
+### Changed
+
+- **A second look settles the answer.** The ranking scores items one by one in a crowd of
+  look-alikes. Unless one of them wins clearly, the best six are now read side by side with
+  their answers in one call: a choice between them, in both orders, puts them in order, and a
+  verdict of its own decides whether to answer. On 914 questions about a private tree that nobody
+  had tuned on, right results went from 83.4% to 93.8%, most of it unanswerable ones now held
+  (49% → 83%).
+- **A request that asks two things is answered by the two items that answer one each**, instead
+  of being held because neither answers all of it. Of 170 such requests with both answers filed
+  the second look alone answered 33; now all of them, 168 with a right answer first. When only
+  one of the two is filed it leads as an `alternative` (49 of 84 would have been `recommended`,
+  now none): whether a search asks several things is asked beside the route, one small call that
+  nothing waits for.
+- **A search about to hold looks once more**, straight through the questions filed in scope,
+  whatever their node or words. +16/−0 on the development searches.
+- **A doubtful filing is compared by what the nodes hold.** Below 0.7 the likely nodes each show
+  the six items they hold that are closest to the new Q&A. On 389 Q&As from a private tree that
+  nobody had tuned on, filed right 85.9% → 94.1%. A Q&A that fits none of them is a 400, as 97.0% of 236 from outside
+  the tree were (94.1% before). `trace.router` is then `file`.
+- **`score`, `role` and `abstained` have one meaning each.** `score` is 0 to 1 for every item: how
+  surely it answers, sent as it is. `role` follows it, and an answered search never leads with a
+  `reference`. `abstained` is a verdict of its own; no line on `score` reproduces it. The first
+  item is the answer, and neither `score` nor `role` rises down the list, so a client that sorts by
+  them keeps it first.
+- An unsure route also ranks the items of its **four** next-best nodes (was two): 94.3% → 94.8%.
+- A search lands on the node its answer is filed under when the route was unsure, not only when it
+  had refused. Right node on the 1,902-node benchmark 87.8% → 93.1%.
+- `descent_done` is sent once, when the landing is final, with the same `leaf_id` and `path` as
+  the result, from the cache too. It used to come before the ranking.
+- `limit` cuts the answer, not the comparison.
+
+### Added
+
+- **A look that fails or runs out of time leaves the result before it.** Each has a tenth of
+  `DECISION_TREE_RUN_TIMEOUT_SECS`. The `run` log line says which look settled a search (`look`),
+  and one that fell back is not cached.
+
+### Fixed
+
+- A long conversation no longer pushes a request past the evaluator's limit (HTTP 422, then a
+  502): the latest 16 KB of it are read.
+- Reading a few rows of a category, or whether it holds more than that, no longer loads all of it.
+
+### Removed
+
+- **The LLM review of unsure routes.** Against the same searches it moved 91.8% to 91.9%, and on
+  914 unseen ones 83.4% to 83.5%. The LLM settings, `POST /api/llm/models` and
+  `DECISION_TREE_INIT_LLM_*` still exist; search and ingest do not use them. `trace.router` is
+  never `llm`, and there is no `llm review` step or log line.
+
 ## 0.11.0
 
 Measured for the first time against a private tree that people maintain by hand (about 250

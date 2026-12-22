@@ -6,7 +6,7 @@ RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 # ca-certificates is not in slim, and the server verifies TLS to the decision
-# model host and the optional LLM host with the system trust store (rustls-native-certs).
+# model host with the system trust store (rustls-native-certs).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

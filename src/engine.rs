@@ -4,6 +4,7 @@ use crate::models::*;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -35,18 +36,30 @@ async fn judge(
     Ok(judgment)
 }
 
+/// Where a run landed, said once and last: `descent_done` carries the same
+/// `leaf_id` and `path` as the result that follows it. `trace` keeps what the
+/// route itself decided.
+async fn emit_landing(
+    sender: &Option<mpsc::Sender<Value>>,
+    leaf: Option<&str>,
+    path: &[PathPart],
+    trace: &Trace,
+) {
+    emit(
+        sender,
+        json!({"type":"descent_done","run_id":trace.run_id,"leaf_id":leaf,"path":path,"score":trace.score,"trace":trace}),
+    )
+    .await;
+}
+
 pub async fn execute(
     state: AppState,
-    request: RunRequest,
+    mut request: RunRequest,
     sender: Option<mpsc::Sender<Value>>,
 ) -> Result<Value, Error> {
-    // Tests pin the evaluator or the LLM. A real run needs a decision API key:
-    // nothing is routed without one, and the optional LLM only reviews the
-    // decision model's unsure picks.
-    if !state.decision.choice_scripted()
-        && !state.decision.llm_pinned()
-        && !state.decision.key_set()
-    {
+    // Tests script the evaluator. A real run needs a decision API key: nothing
+    // is routed or ranked without one.
+    if !state.decision.choice_scripted() && !state.decision.key_set() {
         return Err(Error::BadRequest(
             "Decision API key is required. Add it in Settings → Models.".into(),
         ));
@@ -54,6 +67,7 @@ pub async fn execute(
     let started = std::time::Instant::now();
     let mode = request.mode.clone();
     let text = request.text();
+    request.context = recent_turns(&request.context);
     // A search asked before, against the same knowledge and settings, is
     // answered from the cache: the route and the ranking would come out the same.
     let cache_key = (mode == "search").then(|| {
@@ -87,16 +101,29 @@ pub async fn execute(
         );
         return Ok(cached);
     }
+    // Whether a search asks several things is asked beside the route and the
+    // ranking, which take longer: nothing ever waits for it.
+    let mut several = std::pin::pin!(asks_several(&state, &text, &request.context, &sender));
+    let mut asked = None;
     let Routed {
         leaf,
         path,
         trace,
         runners_up,
+        probabilities,
     } = match filed_category(&state, &request)? {
-        Some(category) => stored_route(&state.taxonomy()?, &category, &mode, &sender).await,
-        None => descend(&state, &text, &request, sender.clone()).await?,
+        Some(category) => stored_route(&state.taxonomy()?, &category, &mode),
+        None => {
+            let route = descend(&state, &text, &request, sender.clone());
+            if mode == "search" {
+                alongside(&mut several, &mut asked, route).await?
+            } else {
+                route.await?
+            }
+        }
     };
     if mode == "ingest" {
+        emit_landing(&sender, leaf.as_deref(), &path, &trace).await;
         let (question, answer) = if !request.question.trim().is_empty() {
             (
                 request.question.trim().to_string(),
@@ -214,9 +241,11 @@ pub async fn execute(
                 .into_iter()
                 .filter(|id| in_scope(id))
                 .collect();
-            let mut rescued = state.store.active_in(&below)?;
+            let mut rescued = state.store.active_in_up_to(&below, RESCUE_MAX_ITEMS + 1)?;
             if rescued.len() > RESCUE_MAX_ITEMS {
-                rescued = state.store.active_in(std::slice::from_ref(runner))?;
+                rescued = state
+                    .store
+                    .active_in_up_to(std::slice::from_ref(runner), RESCUE_MAX_ITEMS)?;
             }
             candidates.extend(
                 rescued
@@ -232,11 +261,11 @@ pub async fn execute(
             .start_node
             .as_deref()
             .map(|id| descendant_ids(&nodes, id).into_iter().collect());
-        let matched = word_matches(&state, &lexical_text(&text, &request.context), |node| {
-            in_scope(node) && walked.as_ref().is_none_or(|under| under.contains(node))
-        })?;
+        let walkable =
+            |node: &str| in_scope(node) && walked.as_ref().is_none_or(|under| under.contains(node));
+        let words = lexical_text(&text, &request.context);
         candidates.extend(
-            matched
+            word_matches(&state, &words, RECALL_ITEMS, walkable)?
                 .into_iter()
                 .filter(|item| pooled.insert(item.id.clone())),
         );
@@ -246,34 +275,43 @@ pub async fn execute(
         )
         .await;
         let pool = candidates.len();
-        let ranked = rank(
+        // The second look compares its six whatever `limit` asks for; the
+        // answer is cut to `limit` at the end.
+        let first_pass = rank(
             &state,
             &text,
             &request.context,
             candidates,
             leaf.as_deref(),
-            request.limit,
+            request.limit.max(SETTLE_ITEMS),
             sender.clone(),
-        )
-        .await?;
-        let abstained = ranked.first().is_none_or(|item| holds(item.score));
-        let items: Vec<RankedItem> = if abstained {
-            ranked
-                .into_iter()
-                .map(|mut item| {
-                    item.role = "reference".into();
-                    item
-                })
-                .collect()
-        } else {
-            ranked
+        );
+        let ranked = alongside(&mut several, &mut asked, first_pass).await?;
+        let looker = Looker {
+            state: &state,
+            nodes: &nodes,
+            query: &text,
+            context: &request.context,
+            landed: &categories,
+            probabilities: &probabilities,
+            several: asked == Some(true),
+            sender: &sender,
         };
-        // A route that said "outside the tree" is contradicted by an item that
-        // answers the request: the search lands where that item is filed. The
-        // trace keeps what the route itself decided. (An item filed on the
-        // `root` node itself lands there, above the walk: an empty path.)
+        let Verdict {
+            mut items,
+            abstained,
+            look,
+        } = looker.verdict(ranked, walkable).await;
+        items.truncate(request.limit);
+        level(&mut items);
+        // An answered search lands where its answer is filed when the route was
+        // not sure of its pick, and when it said "outside the tree": the item
+        // contradicts it. The trace keeps what the route itself decided. (An
+        // item filed on the `root` node itself lands there, above the walk: an
+        // empty path.)
+        let unsure = leaf.is_none() || trace.score.unwrap_or(0.0) < LANDING_BELOW;
         let (leaf, path) = match items.first() {
-            Some(top) if leaf.is_none() && !abstained => {
+            Some(top) if !abstained && unsure && leaf.as_ref() != Some(&top.item.category_id) => {
                 let walk: Vec<String> = scope
                     .descent_nodes
                     .iter()
@@ -296,6 +334,7 @@ pub async fn execute(
             route_p = %shown(trace.score),
             route_leaf = trace.leaf_id.as_deref().unwrap_or(""),
             pool,
+            look,
             abstained,
             top = items.first().map_or("", |item| item.item.id.as_str()),
             top_score = %shown(items.first().map(|item| item.score)),
@@ -304,16 +343,25 @@ pub async fn execute(
             "run"
         );
         let result = SearchResult {
-            query: text,
+            query: text.clone(),
             items,
             leaf_id: leaf,
             path,
             trace,
             abstained,
         };
+        emit_landing(
+            &sender,
+            result.leaf_id.as_deref(),
+            &result.path,
+            &result.trace,
+        )
+        .await;
         emit(&sender, json!({"type":"search_done","leaf_id":result.leaf_id,"abstained":result.abstained,"items":result.items,"results":result.items,"query":result.query,"path":result.path,"trace":result.trace})).await;
         let value = serde_json::to_value(result)?;
-        if let Some(key) = cache_key {
+        // A search that fell back is answered, not remembered: asked again it
+        // gets the look it missed.
+        if let Some(key) = cache_key.filter(|_| look != LOOK_FAILED) {
             state.results.put(key, value.clone());
         }
         Ok(value)
@@ -363,6 +411,8 @@ struct Routed {
     trace: Trace,
     /// Next-best nodes of an unsure route, best first (see [`RESCUE_BELOW`]).
     runners_up: Vec<String>,
+    /// How likely the route found each node on its menu.
+    probabilities: BTreeMap<String, f64>,
 }
 
 /// The category a stored row is already filed under, when an ingest addresses
@@ -394,17 +444,11 @@ fn filed_category(state: &AppState, request: &RunRequest) -> Result<Option<Strin
 
 /// A route nobody was asked for: the row's own category, with the same shape a
 /// forced single-node start has (`flat`, no steps, no probabilities).
-async fn stored_route(
-    nodes: &[Node],
-    category: &str,
-    mode: &str,
-    sender: &Option<mpsc::Sender<Value>>,
-) -> Routed {
+fn stored_route(nodes: &[Node], category: &str, mode: &str) -> Routed {
     let pool: Vec<String> = nodes.iter().map(|node| node.id.clone()).collect();
     let path = path_parts(nodes, &pool, category);
-    let run_id = Uuid::new_v4().to_string();
     let trace = Trace {
-        run_id: run_id.clone(),
+        run_id: Uuid::new_v4().to_string(),
         mode: mode.to_string(),
         router: "flat".into(),
         steps: vec![],
@@ -417,16 +461,12 @@ async fn stored_route(
             alive: false,
         }],
     };
-    emit(
-        sender,
-        json!({"type":"descent_done","run_id":run_id,"leaf_id":category,"path":path,"score":null,"trace":trace}),
-    )
-    .await;
     Routed {
         leaf: Some(category.to_string()),
         path,
         trace,
         runners_up: vec![],
+        probabilities: BTreeMap::new(),
     }
 }
 
@@ -441,13 +481,44 @@ pub fn run_deadline() -> std::time::Duration {
     std::time::Duration::from_secs(seconds)
 }
 
-/// Wall-clock budget for an LLM review alone. The call may retry and the model
-/// may deliberate over the menu, so without a ceiling a slow reply eats the
-/// whole run deadline and the request dies as a timeout instead of keeping
-/// the decision model's pick. A third of the deadline leaves room for the
-/// ranking that follows.
-fn llm_route_budget() -> std::time::Duration {
-    run_deadline() / 3
+/// Wall-clock budget for one look past the first result (12 s of the default
+/// 120). A look takes about a second, so this only stops one that hangs or
+/// keeps retrying from taking the whole run down with it.
+fn look_budget() -> std::time::Duration {
+    run_deadline() / 10
+}
+
+/// Runs `main` and lets `side` get on meanwhile, without ever waiting for it:
+/// `found` holds what it came back with, if it did.
+async fn alongside<T, S>(
+    side: &mut (impl Future<Output = S> + Unpin),
+    found: &mut Option<S>,
+    main: impl Future<Output = T>,
+) -> T {
+    let mut main = std::pin::pin!(main);
+    loop {
+        tokio::select! {
+            biased;
+            answer = &mut *side, if found.is_none() => *found = Some(answer),
+            result = &mut main => return result,
+        }
+    }
+}
+
+/// What `look` found, or `None` with a line in the log when it failed or ran
+/// out of time: the result the caller already had then stands.
+async fn within<T>(name: &str, look: impl Future<Output = Result<T, Error>>) -> Option<T> {
+    match tokio::time::timeout(look_budget(), look).await {
+        Ok(Ok(found)) => Some(found),
+        Ok(Err(error)) => {
+            tracing::warn!("{name} failed, keeping the result before it: {error}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("{name} ran out of time, keeping the result before it");
+            None
+        }
+    }
 }
 
 async fn descend(
@@ -475,9 +546,7 @@ async fn descend(
         None => scope.descent_start.clone(),
     };
     // One decision-model choice over every node in scope, or over a recalled
-    // menu when the scope is too big for one choice. A doubtful pick goes to
-    // the LLM when one is configured; the decision model always ranks the items
-    // afterwards.
+    // menu when the scope is too big for one choice.
     if let Some(result) = flat_route(
         state,
         &nodes,
@@ -506,16 +575,12 @@ async fn descend(
             alive: false,
         }],
     };
-    emit(
-        &sender,
-        json!({"type":"descent_done","run_id":run_id,"leaf_id":null,"path":[],"score":null,"trace":trace}),
-    )
-    .await;
     Ok(Routed {
         leaf: None,
         path: vec![],
         trace,
         runners_up: vec![],
+        probabilities: BTreeMap::new(),
     })
 }
 
@@ -631,6 +696,7 @@ async fn flat_route(
             path,
             trace,
             runners_up: vec![],
+            probabilities: BTreeMap::new(),
         }));
     }
     // Every node in scope is the menu whenever one decision-model choice can
@@ -674,6 +740,7 @@ async fn flat_route(
         filed_hints(&word_matches(
             state,
             &lexical_text(query, &request.context),
+            RECALL_ITEMS,
             |node| on_menu.contains(node),
         )?)
     } else {
@@ -800,42 +867,36 @@ async fn flat_route(
     let mut choice = choice;
     let mut router = String::from("flat");
     let mut score = score;
-    // A doubtful pick goes to the LLM when one is configured: it reads the same
-    // menu, in tree order, and picks again. A confident pick never pays for it.
-    let asked = std::time::Instant::now();
-    let reviewed = if review_needed(score, state.decision.llm_routing()) {
-        llm_review(
+    // A doubtful filing is settled by what the likely nodes hold as well as by
+    // what their descriptions say.
+    let filed = if mode == "ingest" {
+        let look = file_compare(
             state,
             nodes,
+            &pool,
             &menu,
             query,
+            request,
             &conversation,
+            start,
             &probabilities,
-            start.is_none(),
-            &hints,
             sender,
-        )
-        .await
+        );
+        within("the filing comparison", look).await.flatten()
     } else {
         None
     };
-    if let Some((pick, review_step)) = reviewed {
-        // What the review did, so its worth can be read off the log: how often
-        // it runs, how long it takes and how often it changes the pick.
-        let llm = pick.as_deref().unwrap_or("__none__");
-        tracing::info!(
-            decision = %choice,
-            decision_p = %shown(score),
-            llm = %llm,
-            changed = llm != choice,
-            ms = asked.elapsed().as_millis() as u64,
-            "llm review"
-        );
-        steps.push(review_step);
-        router = "llm".into();
-        score = None;
-        abstained = pick.is_none();
-        choice = pick.unwrap_or_else(|| "__none__".into());
+    if let Some(filed) = filed {
+        abstained = filed.node.is_none();
+        choice = filed.node.unwrap_or_else(|| "__none__".into());
+        score = Some(filed.probability);
+        router = "file".into();
+        for step in filed.steps {
+            steps.push(TraceStep {
+                depth: steps.len(),
+                ..step
+            });
+        }
     }
     let mut leaf = (!abstained).then(|| choice.clone());
     // A pick whose subtree did not fit the recalled menu has only been seen
@@ -843,6 +904,7 @@ async fn flat_route(
     // walk can still stay there. Each round is one level of the tree deeper,
     // so this ends; on the benchmarks no branch was ever cut.
     let mut rescue = None;
+    let mut probabilities = probabilities;
     if let Some(id) = leaf.clone()
         && Some(id.as_str()) != start
         && menu.len() < pool.len()
@@ -866,12 +928,15 @@ async fn flat_route(
                 step.depth += offset;
                 step
             }));
-            if inner.trace.router == "llm" {
-                router = "llm".into();
+            if inner.trace.router != "flat" {
+                router = inner.trace.router;
             }
             score = inner.trace.score;
             leaf = inner.leaf;
             rescue = Some(inner.runners_up);
+            if !inner.probabilities.is_empty() {
+                probabilities = inner.probabilities;
+            }
         }
     }
     let runners_up = rescue.unwrap_or_else(|| {
@@ -906,17 +971,286 @@ async fn flat_route(
         json!({"type":"descent_step","status":"answered","depth":0,"run_id":run_id,"nodes":steps,"beams":[{"node_id":leaf,"path":path,"score":score,"alive":false}]}),
     )
     .await;
-    emit(
-        sender,
-        json!({"type":"descent_done","run_id":run_id,"leaf_id":leaf,"path":path,"score":score,"trace":trace}),
-    )
-    .await;
     Ok(Some(Routed {
         leaf,
         path,
         trace,
         runners_up,
+        probabilities,
     }))
+}
+
+/// A filing whose first choice is at least this sure is not compared: half the
+/// filings on the 1,902-node benchmark, a quarter on a private tree. Comparing
+/// those too filed no more of them right.
+const FILE_BELOW: f64 = 0.7;
+
+/// Nodes a filing is compared over: the likeliest of the first choice, and the
+/// ones that hold the items closest to the new Q&A in words. The second group
+/// brings in nodes the first choice missed (94.3% → 95.3% on a private tree).
+const FILE_LIKELY: usize = 8;
+const FILE_NEAR: usize = 8;
+
+/// Items each of those nodes shows, and characters of their questions and
+/// answers. The answers are the largest single step (on a private tree 91.2% with
+/// questions alone, 94.3% with them; 86.0% with neither). Eleven other counts,
+/// lengths and layouts were within noise.
+const FILE_SHOWN: usize = 6;
+const FILE_QUESTION_CHARS: usize = 90;
+const FILE_ANSWER_CHARS: usize = 160;
+
+/// Most bytes the compared nodes take together. Sixteen nodes of Korean text
+/// fit whole; what does not is cut evenly, so the call always stays under the
+/// evaluator's limit.
+const FILE_MENU_BYTES: usize = 100_000;
+
+/// How much the first choice counts beside the comparison (the exponent of its
+/// probability), and the least a node it barely considered counts as. Without
+/// it the comparison spoils three times as many filings the first choice had
+/// right (21 against 7 over four sets).
+const FILE_PRIOR: f64 = 0.5;
+const FILE_FLOOR: f64 = 0.01;
+
+/// A filing is refused when the comparison gives "none of these" this much, even
+/// with a node ahead of it. Announcements and event notices reach 0.15 to 0.25
+/// under the node they belong to, so the line sits above that. Of 1,391 Q&As
+/// from inside the tree 5 are refused for it (8 at 0.15), of 236 from outside
+/// 97.0% are (97.9% at 0.15, 94.1% by the first choice alone): measured on
+/// cases the line was not chosen on. What it gives up is the hardest kind: of
+/// 200 from a neighbouring subtree it refuses 76.5%, against 82.5% at 0.15 and
+/// 71.5% by the first choice alone.
+const FILE_REFUSE: f64 = 0.25;
+
+const FILE_RULES: &str = "새 지식(Q&A) 하나를 넣을 분류를 고르세요. 나중에 이 질문을 할 사람이 찾아갈 곳이어야 합니다.\n- 분류의 이름·설명이 말하는 범위와, 그 분류에 이미 든 질문들이 다루는 주제를 함께 보세요.\n- 이미 든 질문이 새 Q&A 와 같은 일(같은 기능·같은 절차·같은 상황)을 다루는 분류가 알맞습니다. 낱말만 겹치는 것은 근거가 아닙니다.\n- 여러 곳이 맞으면 가장 구체적인 곳을 고르세요.";
+
+const FILE_NONE: &str =
+    "어느 분류에도 속하지 않음 — 이 분류들이 다루는 제품·서비스·주제에 대한 지식이 아님";
+
+/// Where the comparison files a Q&A: `None` when nothing in the tree fits.
+struct Filed {
+    node: Option<String>,
+    probability: f64,
+    steps: Vec<TraceStep>,
+}
+
+/// The filing's second look: a few likely nodes compared by what they hold.
+///
+/// A description says what a node is meant to hold. On a tree people maintain,
+/// twin nodes carry near-identical descriptions and some say nothing at all, so
+/// the first choice splits its probability between them. What does tell them
+/// apart is the items already inside. Every candidate shows the same amount of
+/// its own closest items: evidence for each, instead of hints under only the
+/// nodes that happen to share words.
+///
+/// Filed in the right node, 1,255 development Q&As: 94.5% by the first choice
+/// alone, 95.1% with an LLM reviewing its unsure picks, 97.3% with this. On 389
+/// from a private tree that nobody had tuned on: 85.9%, 91.0%, 94.1%.
+///
+/// `None` when the first choice was sure or there is nothing to compare.
+#[allow(clippy::too_many_arguments)]
+async fn file_compare(
+    state: &AppState,
+    nodes: &[Node],
+    pool: &[String],
+    menu: &[String],
+    query: &str,
+    request: &RunRequest,
+    conversation: &str,
+    start: Option<&str>,
+    probabilities: &BTreeMap<String, f64>,
+    sender: &Option<mpsc::Sender<Value>>,
+) -> Result<Option<Filed>, Error> {
+    let first = |id: &str| probabilities.get(id).copied().unwrap_or(0.0);
+    let mut likely: Vec<&str> = menu.iter().map(String::as_str).collect();
+    likely.sort_by(|a, b| first(b).total_cmp(&first(a)).then_with(|| a.cmp(b)));
+    let top = likely.first().map_or(0.0, |id| first(id));
+    if top >= FILE_BELOW && top > first("__none__") {
+        return Ok(None);
+    }
+    // The closest items in scope, best first, with their nodes.
+    let inside: HashSet<&str> = pool.iter().map(String::as_str).collect();
+    let index = recall_index(state)?;
+    let near: Vec<(&str, &str)> = index
+        .items
+        .rank(&lexical_text(query, &request.context))
+        .into_iter()
+        .filter_map(|(id, _)| Some((id, index.item_node.get(id)?.as_str())))
+        .filter(|(_, node)| inside.contains(node))
+        .collect();
+    let compared: HashSet<&str> = likely
+        .into_iter()
+        .take(FILE_LIKELY)
+        .chain(near.iter().take(FILE_NEAR).map(|(_, node)| *node))
+        .collect();
+    let scope = ScopeIndex::new(nodes, pool);
+    let ids: Vec<&str> = scope
+        .order
+        .iter()
+        .copied()
+        .filter(|id| compared.contains(id))
+        .collect();
+    if ids.len() < 2 {
+        return Ok(None);
+    }
+    let labels: Vec<(String, String)> = ids
+        .iter()
+        .map(|id| {
+            let label = format!(
+                "{} | 이미 든 질문: {}",
+                scope.label(id),
+                closest_held(state, &near, id)?
+            );
+            Ok((
+                id.to_string(),
+                clip_bytes(&label, FILE_MENU_BYTES / ids.len()),
+            ))
+        })
+        .collect::<Result<_, Error>>()?;
+    // A forced start has to land inside it; a forest walk may refuse.
+    let refusable = start.is_none();
+    let payload = json!({
+        "conversation": conversation,
+        "current_request": query,
+        "mode": request.mode,
+        "path": start.map(|id| node_chain(nodes, pool, id)).unwrap_or_default()
+    });
+    let ask = |entries: Vec<(String, String)>| {
+        let question = Question {
+            kind: "choice".into(),
+            instructions: if refusable {
+                format!(
+                    "{FILE_RULES}\n- 새 Q&A 가 이 분류들이 다루는 주제가 아니면 __none__을 고르세요."
+                )
+            } else {
+                FILE_RULES.into()
+            },
+            criteria: Some(options(entries.into_iter(), refusable.then_some(FILE_NONE))),
+        };
+        let questions = BTreeMap::from([("file".to_string(), question)]);
+        judge(state, sender, payload.clone(), questions)
+    };
+    // The evaluator leans toward what it reads first: asked again in the
+    // opposite order, the lean averages out.
+    let reversed = labels.iter().rev().cloned().collect();
+    let (forward, backward) = tokio::try_join!(ask(labels), ask(reversed))?;
+    let mut held: BTreeMap<String, f64> = BTreeMap::new();
+    for judgment in [&forward, &backward] {
+        let Some(Answer::Choice { probabilities, .. }) = judgment.answers.get("file") else {
+            return Err(Error::Internal("missing file choice".into()));
+        };
+        for (id, p) in probabilities {
+            *held.entry(id.clone()).or_default() += p / 2.0;
+        }
+    }
+    // Two readings that miss differently: the first choice read every node's
+    // description, this one read what the likely nodes hold. Their product is
+    // steadier than either.
+    let scores: Vec<(&String, f64)> = held
+        .iter()
+        .map(|(id, p)| {
+            let score = p.max(1e-4).ln() + FILE_PRIOR * first(id).max(FILE_FLOOR).ln();
+            (id, score.exp())
+        })
+        .collect();
+    let total: f64 = scores.iter().map(|(_, score)| score).sum();
+    let mut settled: Vec<(&String, f64)> = scores
+        .into_iter()
+        .map(|(id, score)| (id, score / total.max(f64::MIN_POSITIVE)))
+        .collect();
+    settled.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let Some((pick, probability)) = settled.first().map(|(id, p)| (id.to_string(), *p)) else {
+        return Ok(None);
+    };
+    // The comparison's own "none", before the first choice is mixed in. That one
+    // read descriptions only and rarely says none, so the product buries a
+    // refusal the contents make plain.
+    let none = held.get("__none__").copied().unwrap_or(0.0);
+    let refused = refusable && (pick == "__none__" || none >= FILE_REFUSE);
+    let node = (!refused).then_some(pick);
+    let step = |name: &str, rows: Vec<(&String, f64)>, reason: &str| TraceStep {
+        depth: 0,
+        node_id: start.map(str::to_string),
+        node_name: name.into(),
+        path: vec![],
+        candidates: rows
+            .into_iter()
+            .map(|(id, p)| Candidate {
+                id: (id != "__none__").then(|| id.clone()),
+                name: if id == "__none__" {
+                    "no matching topic".into()
+                } else {
+                    node_name(nodes, id)
+                },
+                probability: Some(p),
+            })
+            .collect(),
+        choice_id: node.clone(),
+        choice_name: node
+            .as_deref()
+            .map_or("no matching topic".into(), |id| node_name(nodes, id)),
+        confidence: None,
+        reason: reason.into(),
+    };
+    let steps = vec![
+        step(
+            "file compare",
+            held.iter().map(|(id, p)| (id, *p)).collect(),
+            "file: likely nodes compared by what they hold",
+        ),
+        step("file settle", settled, "file: both readings together"),
+    ];
+    Ok(Some(Filed {
+        node,
+        probability: if refused { none } else { probability },
+        steps,
+    }))
+}
+
+/// The items `node` holds that are closest to a new Q&A, as the comparison
+/// shows them. `near` lists the closest items in scope with their nodes. A node
+/// with fewer matches is filled up with its first items: every candidate shows
+/// the same amount of evidence.
+fn closest_held(state: &AppState, near: &[(&str, &str)], node: &str) -> Result<String, Error> {
+    let wanted: Vec<String> = near
+        .iter()
+        .filter(|(_, filed)| *filed == node)
+        .take(FILE_SHOWN)
+        .map(|(item, _)| item.to_string())
+        .collect();
+    let mut rows = state.store.active_by_ids(&wanted)?;
+    rows.retain(|item| item.category_id == node);
+    if rows.len() < FILE_SHOWN {
+        let own = state
+            .store
+            .active_in_up_to(&[node.to_string()], 2 * FILE_SHOWN)?;
+        let missing = FILE_SHOWN - rows.len();
+        rows.extend(
+            own.into_iter()
+                .filter(|item| !wanted.contains(&item.id))
+                .take(missing),
+        );
+    }
+    if rows.is_empty() {
+        return Ok("(아직 없음)".into());
+    }
+    let line = |text: &str, max: usize| -> String {
+        text.replace('\u{200b}', "")
+            .replace('\n', " ")
+            .chars()
+            .take(max)
+            .collect()
+    };
+    let held: Vec<String> = rows
+        .iter()
+        .map(|item| {
+            format!(
+                "{} → {}",
+                line(&item.question, FILE_QUESTION_CHARS),
+                line(&item.answer, FILE_ANSWER_CHARS)
+            )
+        })
+        .collect();
+    Ok(held.join(" / "))
 }
 
 /// Below this chosen probability a search also ranks the items of the next
@@ -927,12 +1261,19 @@ async fn flat_route(
 /// to +0.9pp in every tree shape.
 const RESCUE_BELOW: f64 = 0.9;
 
-/// Runners-up a search ranks besides the chosen node.
-const RESCUE_NODES: usize = 2;
+/// Runners-up a search ranks besides the chosen node. With the second look to
+/// tell look-alikes apart, more of them only helps: 2, 3 and 4 answered 94.3%,
+/// 94.5% and 94.8% of the 3,643 development searches (4 against 2: +22/-7).
+const RESCUE_NODES: usize = 4;
 
 /// A runner-up whose subtree holds more items than this contributes only its
-/// own: rescue must not turn one ranking call into dozens.
+/// own, and no more than this many of them: rescue must not turn one ranking
+/// call into dozens.
 const RESCUE_MAX_ITEMS: usize = 64;
+
+/// Below this route probability an answered search lands on the node its answer
+/// is filed under. Anything from 0.6 to 0.9 landed the same.
+const LANDING_BELOW: f64 = 0.8;
 
 /// Items a search adds to its pool by their words alone: the best BM25 matches
 /// of the request among the items in scope ([`crate::recall`]), wherever they
@@ -981,101 +1322,6 @@ fn runners_up(
         .collect()
 }
 
-/// Below this chosen probability a configured LLM reviews the decision model's
-/// pick. On the golden set's `standard` tree most route errors sit below it
-/// while most requests sit above and never wait for the LLM.
-///
-/// What the review is worth since the menu shows filed questions (0.11,
-/// reviewer `muse-ember-1.0` at `low`): it settles 9% of golden requests, 27%
-/// on the 1,902-node benchmark and 45% on a private tree. A
-/// search gains little, because the pool already holds the answer when the
-/// route is one node off: right node 84.9% -> 87.3% and E2E 88.5% -> 89.2% on
-/// the benchmark, nothing measurable on the other two. An ingest gains a lot,
-/// because there the node is the result: Q&As filed in the right node went
-/// from 122-126 to 131-134 of 160 on the benchmark and from 65-66 to 68 of 68 on
-/// golden.
-/// Its price is the tail: p95 of a search 1 s without it, 7-9 s with.
-const LLM_REVIEW_BELOW: f64 = 0.8;
-
-/// A configured LLM reviews only doubtful picks: a confident one never waits.
-fn review_needed(chosen_probability: Option<f64>, llm_configured: bool) -> bool {
-    llm_configured && chosen_probability.is_some_and(|p| p < LLM_REVIEW_BELOW)
-}
-
-/// Hand a doubtful flat pick to the LLM, with the menu the decision model chose
-/// from. `None` when the call fails or runs past its budget: the decision
-/// model's pick then stands, scope check and all.
-#[allow(clippy::too_many_arguments)]
-async fn llm_review(
-    state: &AppState,
-    nodes: &[Node],
-    menu: &[String],
-    query: &str,
-    conversation: &str,
-    probabilities: &BTreeMap<String, f64>,
-    abstain: bool,
-    hints: &HashMap<String, String>,
-    sender: &Option<mpsc::Sender<Value>>,
-) -> Option<(Option<String>, TraceStep)> {
-    emit(
-        sender,
-        json!({"type":"descent_step","status":"asking","depth":1,"reviewing":menu.len()}),
-    )
-    .await;
-    let reviewed = tokio::time::timeout(
-        llm_route_budget(),
-        state
-            .decision
-            .review(query, conversation, nodes, menu, abstain, hints),
-    )
-    .await;
-    let route = match reviewed {
-        Ok(Ok(route)) => route,
-        Ok(Err(error)) => {
-            tracing::warn!("llm review failed, keeping the decision pick: {error}");
-            return None;
-        }
-        Err(_) => {
-            tracing::warn!("llm review failed, keeping the decision pick: route budget spent");
-            return None;
-        }
-    };
-    emit(
-        sender,
-        json!({"type":"usage","source":"llm","calls":route.meter.calls,"input_tokens":route.meter.usage.input_tokens,"output_tokens":route.meter.usage.output_tokens}),
-    )
-    .await;
-    let leaf = route.leaf.filter(|id| menu.contains(id));
-    let mut candidates: Vec<Candidate> = menu
-        .iter()
-        .map(|id| Candidate {
-            id: Some(id.clone()),
-            name: node_name(nodes, id),
-            probability: probabilities.get(id).copied(),
-        })
-        .collect();
-    candidates.sort_by(|a, b| {
-        b.probability
-            .unwrap_or(0.0)
-            .total_cmp(&a.probability.unwrap_or(0.0))
-    });
-    let step = TraceStep {
-        depth: 1,
-        node_id: None,
-        node_name: "llm review".into(),
-        path: vec![],
-        candidates,
-        choice_id: leaf.clone(),
-        choice_name: leaf
-            .as_deref()
-            .map(|id| node_name(nodes, id))
-            .unwrap_or_else(|| "no matching topic".into()),
-        confidence: None,
-        reason: format!("llm review: {query}"),
-    };
-    Some((leaf, step))
-}
-
 /// A choice's options in the order given, the way out last. The evaluator
 /// leans toward what it reads first, so the order is part of the question:
 /// nodes go in tree order, where siblings sit side by side, and `__none__`
@@ -1093,12 +1339,14 @@ fn options(entries: impl Iterator<Item = (String, String)>, none: Option<&str>) 
 }
 
 /// The active items filed under the nodes `inside` accepts that share the most
-/// words with the request, best first: at most [`RECALL_ITEMS`]. One lookup
-/// with two readers. The route shows them under their nodes as evidence of
-/// what each node holds ([`filed_hints`]); a search adds them to its pool.
+/// words with the request, best first: at most `most`. One lookup with three
+/// readers. The route shows them under their nodes as evidence of what each
+/// node holds ([`filed_hints`]), a search adds them to its pool, and a search
+/// about to hold picks from more of them ([`Looker::direct_items`]).
 fn word_matches(
     state: &AppState,
     text: &str,
+    most: usize,
     inside: impl Fn(&str) -> bool,
 ) -> Result<Vec<Item>, Error> {
     let index = recall_index(state)?;
@@ -1107,7 +1355,7 @@ fn word_matches(
         .rank(text)
         .into_iter()
         .filter(|(id, _)| index.item_node.get(*id).is_some_and(|node| inside(node)))
-        .take(RECALL_ITEMS)
+        .take(most)
         .map(|(id, _)| id.to_string())
         .collect();
     // The index remembers where an item was filed when it was built; the row
@@ -1135,14 +1383,13 @@ const HINT_RULE: &str = " 분류 설명 끝의 '이미 있는 질문'은 그 분
 /// The questions already filed under each node that share the most words with
 /// the request, by node. A description says what a node is meant to hold; the
 /// questions filed there show what it does hold, and that is what the choice
-/// was missing. Shown to the decision model and to the LLM alike.
+/// was missing.
 ///
 /// Measured against the same walk without them. The 1,902-node benchmark:
-/// right node 69.5% → 84.9% (decision model alone; an LLM reviewing half the
-/// requests had reached 78%). Golden: 95.9% → 97.1%. A private
+/// right node 69.5% → 84.9%. Golden: 95.9% → 97.1%. A private
 /// tree, whose descriptions name little of what is filed: 53% → 60%.
 ///
-/// Returns, by node, the text its label ends with: the same text for both.
+/// Returns, by node, the text its label ends with.
 fn filed_hints(matches: &[Item]) -> HashMap<String, String> {
     let mut shown: HashMap<&str, Vec<String>> = HashMap::new();
     let mut bytes = 0;
@@ -1853,6 +2100,48 @@ fn node_name(nodes: &[Node], id: &str) -> String {
         .map(|node| node.name.clone())
         .unwrap_or_default()
 }
+/// Most bytes of prior conversation the evaluator is shown. Every call of a run
+/// carries it, some twice, beside menus of up to 100 KB, and the evaluator
+/// refuses a request past 250,000 bytes or 65,536 tokens (HTTP 422): thirty-two
+/// long turns alone went over. What a request leaves out is in its latest
+/// turns, and those are the ones kept.
+const CONTEXT_MAX_BYTES: usize = 16_000;
+
+/// The latest turns that fit in [`CONTEXT_MAX_BYTES`], in order. A last turn
+/// longer than that is cut, not dropped.
+fn recent_turns(context: &[Value]) -> Vec<Value> {
+    let mut room = CONTEXT_MAX_BYTES;
+    let mut kept = Vec::new();
+    for turn in context.iter().rev() {
+        let bytes = turn.to_string().len();
+        if bytes > room {
+            if kept.is_empty() {
+                kept.push(clip_turn(turn, room));
+            }
+            break;
+        }
+        room -= bytes;
+        kept.push(turn.clone());
+    }
+    kept.reverse();
+    kept
+}
+
+/// One turn with its text cut to `max` bytes.
+fn clip_turn(turn: &Value, max: usize) -> Value {
+    match turn {
+        Value::String(text) => Value::String(clip_bytes(text, max)),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| match value {
+                Value::String(text) => (key.clone(), Value::String(clip_bytes(text, max))),
+                other => (key.clone(), other.clone()),
+            })
+            .collect(),
+        other => Value::String(clip_bytes(&other.to_string(), max)),
+    }
+}
+
 fn render_context(query: &str, context: &[Value]) -> String {
     let mut lines = Vec::new();
     for turn in context {
@@ -1958,6 +2247,15 @@ fn role_for(score: f64) -> &'static str {
 /// [`HOLD_BELOW`].
 fn holds(score: f64) -> bool {
     !at_least(score, HOLD_BELOW)
+}
+
+/// `text` cut to at most `max` bytes, with an ellipsis when something was cut.
+fn clip_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let end = text.floor_char_boundary(max.saturating_sub('…'.len_utf8()));
+    format!("{}…", &text[..end])
 }
 
 /// First `max` characters of `text`, with an ellipsis when something was cut.
@@ -2103,8 +2401,8 @@ async fn rank(
                 }
                 _ => 0.0,
             };
-            let score = relevance * 0.7
-                + (directness / 2.0) * 0.3
+            let reading = first_reading(relevance, directness);
+            let score = reading
                 + if nested && prefer == Some(item.category_id.as_str()) {
                     LEVEL_BONUS
                 } else {
@@ -2118,17 +2416,825 @@ async fn rank(
                 role: role_for(score).into(),
                 score,
             };
-            emit(&sender, json!({"type":"candidate_evaluated","item_id":ranked_item.item.id,"score":ranked_item.score,"role":ranked_item.role})).await;
+            emit(&sender, json!({"type":"candidate_evaluated","item_id":ranked_item.item.id,"score":reading,"role":ranked_item.role})).await;
             ranked.push(ranked_item);
         }
     }
-    ranked.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.item.id.cmp(&b.item.id))
-    });
+    ranked.sort_by(best_first);
     ranked.truncate(limit);
     Ok(ranked)
+}
+
+/// Highest score first, then by id: the same rows always come out in the same
+/// order.
+fn best_first(a: &RankedItem, b: &RankedItem) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.item.id.cmp(&b.item.id))
+}
+
+/// The first pass's reading of one item, 0 to 1, without [`LEVEL_BONUS`].
+fn first_reading(relevance: f64, directness: f64) -> f64 {
+    relevance * 0.7 + (directness / 2.0) * 0.3
+}
+
+/// Candidates the second look reads side by side, and characters of each it
+/// shows: question, answer, and the answer inside an option of the choice.
+/// Measured as a whole, not varied one by one. Reading them again in another
+/// order, or with the path each is filed under, changed nothing.
+const SETTLE_ITEMS: usize = 6;
+const SETTLE_QUESTION_CHARS: usize = 600;
+const SETTLE_ANSWER_CHARS: usize = 1_500;
+const SETTLE_OPTION_CHARS: usize = 300;
+
+const SETTLE_NONE: &str = "None of them. They are related but leave the question asked open, or they are about another subject, condition, product, person or step";
+
+/// A first pass this sure of its best item, with nothing else this close, needs
+/// no second look: 63% of searches on the 1,902-node benchmark, 11% on a private
+/// tree. Of the 1,980 development searches it ends, 98.6% are right.
+const SURE: f64 = 0.95;
+const SURE_GAP: f64 = 0.15;
+
+/// The second look answers when its verdict on the best item, the mean of four
+/// readings, reaches this. On the development sets 0.60 to 0.62 is flat, and
+/// 0.54 or 0.66 a point worse. On 914 questions about a private tree that nobody
+/// had tuned on, 83% of the 216 with no answer filed are held instead of 49%, and
+/// 97.0% of the 698 with one come out right instead of 94.0%.
+const ANSWER_LINE: f64 = 0.60;
+
+/// The same line after [`Looker::look_again`]. It has to be higher: at the
+/// ordinary one the second chance also let 3 wrong answers through. At 0.65 it
+/// brings back 16 right answers and no wrong one; 0.64 to 0.68 is flat.
+const RETRY_LINE: f64 = 0.65;
+
+/// A held request is answered in parts when it asks several things and its
+/// candidates cover them all, each at this probability or more.
+///
+/// Of 170 requests that ask two things with both answers filed, 33 were answered
+/// without this and all of them with it, 168 with a right answer first. 84 with
+/// only one of the answers filed are answered no more often than before. Of
+/// 3,643 ordinary searches 9 holds become answers: 5 right, 1 wrong, 3 whose
+/// answer was missed either way. 0.4 to 0.7 stay within a case or two of that;
+/// at 0.3 searches with no answer start to pass.
+const COVERED: f64 = 0.5;
+
+/// A request asks several things, going by the request alone, at this
+/// probability. A clear first-pass winner is then read once more before it is
+/// `recommended`.
+///
+/// 251 of 254 requests that ask two things reach it, and of ordinary searches
+/// 10% on the 1,902-node benchmark, 7% on a private tree and 2% on golden. The
+/// reading then tells the two apart: of 49 items that answer one of two things
+/// none is read as answering the request at 0.6 or more, of 209 clear winners of
+/// ordinary searches 197 are at 0.8 or more. The question costs every search
+/// one call of about 170 tokens and no time; the reading, one more second look
+/// for one search in twelve on the benchmark and one in eighty on a private tree.
+const SEVERAL_ASKED: f64 = 0.9;
+
+/// How sure an item must be of the one thing it answers, and the first pass of
+/// it, to lead a request whose other part nothing answers.
+///
+/// Of 41 requests that ask two things with one of them filed, 85% now lead
+/// with the right item where the second look alone held four in five (93%
+/// before there was one). Of 3,643 ordinary searches 5 holds become half
+/// answers, 2 counted right and 3 wrong: nothing filed answers all of those.
+const HALF_SURE: f64 = 0.9;
+
+/// Role lines for an item the second look read, on how surely its answer
+/// settles the request. Of the answers at 0.80 or more, 99.1% are right on the
+/// 1,902-node benchmark and 98.8% on a private tree.
+const SETTLED_RECOMMENDED: f64 = 0.80;
+const SETTLED_ALTERNATIVE: f64 = 0.55;
+
+/// When the route stopped at a topic that has branches under it and the request
+/// is broad, what was asked for is the topic itself: its own items get this
+/// much more in the choice, times how broad the request is. +24/-2 on the
+/// development searches; 0.35 to 0.65 is flat.
+const OVERVIEW_BONUS: f64 = 0.5;
+const BROAD: f64 = 0.5;
+
+/// What a search about to hold picks from: every item in scope up to
+/// `DIRECT_ITEMS`; past that the items under the likeliest `DIRECT_NODES` nodes
+/// and the closest ones in words. One question lists at most `DIRECT_CHUNK`
+/// items and [`FLAT_MAX_MENU_BYTES`]; a list whose "none of these" reaches
+/// `DIRECT_NONE` is skipped, and the best `DIRECT_PICKS` items at
+/// `DIRECT_FLOOR` or more go on. The set as a whole was measured (+16/-0 on the
+/// development searches), its numbers were not varied one by one.
+const DIRECT_ITEMS: usize = 800;
+const DIRECT_NODES: usize = 4;
+const DIRECT_NODE_ITEMS: usize = 254;
+const DIRECT_WORD_ITEMS: usize = 508;
+const DIRECT_CHUNK: usize = 200;
+const DIRECT_LABEL_CHARS: usize = 120;
+const DIRECT_NONE: f64 = 0.85;
+const DIRECT_FLOOR: f64 = 0.02;
+const DIRECT_PICKS: usize = 10;
+
+/// What a search answers with.
+struct Verdict {
+    items: Vec<RankedItem>,
+    abstained: bool,
+    /// Which look it rests on, for the run log.
+    look: &'static str,
+}
+
+/// What a look before the hold found: the rows with the answer in front, and
+/// whether it answers everything that was asked.
+struct Found {
+    items: Vec<RankedItem>,
+    whole: bool,
+}
+
+/// A look failed or ran out of time, and the result before it stands.
+const LOOK_FAILED: &str = "failed";
+
+/// The row at the top of a first pass that leaves no doubt.
+fn clear_winner(ranked: &[RankedItem]) -> Option<usize> {
+    let mut readings: Vec<(f64, usize)> = ranked
+        .iter()
+        .map(|row| first_reading(row.relevance, row.directness))
+        .zip(0..)
+        .collect();
+    readings.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (best, winner) = *readings.first()?;
+    let next = readings.get(1).map_or(0.0, |(reading, _)| *reading);
+    (at_least(best, SURE) && at_least(best - next, SURE_GAP)).then_some(winner)
+}
+
+/// An item only the first pass read, as a response shows it: that reading, and
+/// never `recommended`, which takes a closer look or a clear win.
+fn unread(mut row: RankedItem) -> RankedItem {
+    row.score = first_reading(row.relevance, row.directness);
+    row.role = match settled_role(row.score) {
+        "recommended" => "alternative",
+        role => role,
+    }
+    .into();
+    row
+}
+
+/// The first pass's own verdict, for when the second look did not come back.
+fn first_verdict(ranked: Vec<RankedItem>) -> Verdict {
+    let abstained = ranked.first().is_none_or(|row| holds(row.score));
+    let items = ranked
+        .into_iter()
+        .map(|mut row| {
+            if abstained {
+                row.role = "reference".into();
+            }
+            row.score = first_reading(row.relevance, row.directness);
+            row
+        })
+        .collect();
+    Verdict {
+        items,
+        abstained,
+        look: LOOK_FAILED,
+    }
+}
+
+/// The role of an item the second look read.
+fn settled_role(answers: f64) -> &'static str {
+    if at_least(answers, SETTLED_RECOMMENDED) {
+        "recommended"
+    } else if at_least(answers, SETTLED_ALTERNATIVE) {
+        "alternative"
+    } else {
+        "reference"
+    }
+}
+
+/// Holds every row to the one ahead of it, so that neither `score` nor `role`
+/// rises down the list. The order is the verdict, and clients sort what they get
+/// by both: the list came in `score` order until 0.11. Now that leaves it as it is.
+///
+/// Of 218 answered requests to a private tree, a client that sorts put an item
+/// that does not answer first 33 times without this and 14 with it.
+fn level(items: &mut [RankedItem]) {
+    let place = |role: &str| match role {
+        "recommended" => 2,
+        "alternative" => 1,
+        _ => 0,
+    };
+    for index in 1..items.len() {
+        let (ahead, rest) = items.split_at_mut(index);
+        let (ahead, row) = (&ahead[index - 1], &mut rest[0]);
+        row.score = row.score.min(ahead.score);
+        if place(&row.role) > place(&ahead.role) {
+            row.role = ahead.role.clone();
+        }
+    }
+}
+
+/// What an item filed on `category` gains in the choice (see
+/// [`OVERVIEW_BONUS`]). `landed` is the route's node and everything below it.
+fn overview_bonus(broad: f64, landed: &[String], category: &str) -> f64 {
+    let topic = landed.len() > 1 && landed.first().is_some_and(|node| node == category);
+    if topic && broad >= BROAD {
+        OVERVIEW_BONUS * broad
+    } else {
+        0.0
+    }
+}
+
+/// What the looks after the first pass need besides the ranked items.
+struct Looker<'a> {
+    state: &'a AppState,
+    nodes: &'a [Node],
+    query: &'a str,
+    context: &'a [Value],
+    /// The node the route picked, then everything below it.
+    landed: &'a [String],
+    /// How likely the route found each node on its menu.
+    probabilities: &'a BTreeMap<String, f64>,
+    /// The request asks several things, as far as [`asks_several`] could tell.
+    several: bool,
+    sender: &'a Option<mpsc::Sender<Value>>,
+}
+
+impl Looker<'_> {
+    /// Which item answers, and whether any does: a clear first pass as it
+    /// stands, else the second look, and one more with other candidates when
+    /// that one would hold. A look that fails costs the search nothing it
+    /// already had: without a second look the first pass decides, without the
+    /// last one the hold stands.
+    async fn verdict(&self, ranked: Vec<RankedItem>, inside: impl Fn(&str) -> bool) -> Verdict {
+        if let Some(winner) = clear_winner(&ranked) {
+            let mut items: Vec<RankedItem> = ranked.iter().cloned().map(unread).collect();
+            items[..=winner].rotate_right(1);
+            items[0].role = "recommended".into();
+            let mut look = "first";
+            if self.several {
+                look = self.read_whole(&mut items[0], ranked).await;
+            }
+            return Verdict {
+                items,
+                abstained: false,
+                look,
+            };
+        }
+        let settled = within("the second look", self.settle(ranked.clone(), false)).await;
+        let Some((mut items, held)) = settled else {
+            return first_verdict(ranked);
+        };
+        if !held {
+            return Verdict {
+                items,
+                abstained: false,
+                look: "second",
+            };
+        }
+        // About to hold: two more ways to an answer, asked at once.
+        let read = items.len().min(SETTLE_ITEMS);
+        let (parts, again) = tokio::join!(
+            within("the look at its parts", self.answered_between(&items, read)),
+            within("the last look", self.look_again(ranked, inside)),
+        );
+        let complete = parts.is_some() && again.is_some();
+        let mut found: Vec<(Found, &str)> = [(parts, "parts"), (again, "last")]
+            .into_iter()
+            .filter_map(|(found, look)| Some((found??, look)))
+            .collect();
+        // A whole answer comes before half of one.
+        found.sort_by_key(|(found, _)| !found.whole);
+        if let Some((found, look)) = found.into_iter().next() {
+            return Verdict {
+                items: found.items,
+                abstained: false,
+                look: match (found.whole, complete) {
+                    (true, _) => look,
+                    (false, true) => "half",
+                    (false, false) => LOOK_FAILED,
+                },
+            };
+        }
+        for item in &mut items {
+            item.role = "reference".into();
+        }
+        Verdict {
+            items,
+            abstained: true,
+            look: if complete { "last" } else { LOOK_FAILED },
+        }
+    }
+
+    /// The role of a clear first-pass winner when the request asks several
+    /// things. That it could be sent does not say that it answers all of them,
+    /// and the second look does read that. The item stays the answer: only its
+    /// score and its role are at stake, and without a reading it is not
+    /// `recommended`.
+    async fn read_whole(&self, lead: &mut RankedItem, ranked: Vec<RankedItem>) -> &'static str {
+        let read = within("the second look", self.settle(ranked, false)).await;
+        let reading = read.and_then(|(rows, _)| {
+            rows.into_iter()
+                .find(|row| row.item.id == lead.item.id)
+                .map(|row| row.score)
+        });
+        lead.score = reading.unwrap_or(lead.score);
+        lead.role = match reading.map(settled_role) {
+            Some("recommended") => "recommended",
+            _ => "alternative",
+        }
+        .into();
+        if reading.is_some() {
+            "first"
+        } else {
+            LOOK_FAILED
+        }
+    }
+
+    /// The second look at a search's best items: one evaluator call that reads
+    /// the top [`SETTLE_ITEMS`] together (twice as many after a retry) and says
+    /// which one answers the request, and whether that one does. Returns the
+    /// rows in their new order and whether to hold.
+    ///
+    /// The first pass scores every item in the pool, in a crowd of look-alikes,
+    /// on whether it "could be sent". Here the few that matter stand side by
+    /// side with their answers: a choice over them, asked in both orders since
+    /// the evaluator leans toward the option it reads first, puts them in
+    /// order. Whether to answer at all is a separate question. A choice always
+    /// has a winner, so the hold is the mean of four readings that err
+    /// differently: the candidate's answer read on its own, the first pass, how
+    /// broad the request is (an overview answers a broad one), and that the
+    /// choice did not say "none of them".
+    ///
+    /// By the first pass alone 91.8% of the 3,643 development searches come out
+    /// right; with this and the two looks before a hold 95.8%.
+    async fn settle(
+        &self,
+        ranked: Vec<RankedItem>,
+        retry: bool,
+    ) -> Result<(Vec<RankedItem>, bool), Error> {
+        if ranked.is_empty() {
+            return Ok((ranked, true));
+        }
+        let most = if retry {
+            2 * SETTLE_ITEMS
+        } else {
+            SETTLE_ITEMS
+        };
+        let mut read = ranked;
+        let rest = read.split_off(read.len().min(most));
+        let ids = labels(read.len());
+        let entries: Vec<(String, String)> = read
+            .iter()
+            .zip(&ids)
+            .map(|(row, id)| {
+                let question = shown_question(&row.item);
+                let answer = clip_chars(&row.item.answer, SETTLE_OPTION_CHARS);
+                (id.clone(), format!("{question} — {answer}"))
+            })
+            .collect();
+        let pick = |entries: Vec<(String, String)>| Question {
+            kind: "choice".into(),
+            instructions: "Which candidate is the best reply to the current request?".into(),
+            criteria: Some(options(entries.into_iter(), Some(SETTLE_NONE))),
+        };
+        let mut questions = BTreeMap::from([
+            ("pick_rev".to_string(), pick(entries.iter().rev().cloned().collect())),
+            ("pick".to_string(), pick(entries)),
+            (
+                "broad".to_string(),
+                Question {
+                    kind: "noul".into(),
+                    instructions: "Is the current request broad or vague: it names a topic without asking one specific thing?".into(),
+                    criteria: None,
+                },
+            ),
+        ]);
+        questions.extend(
+            ids.iter()
+                .map(|id| (format!("ans_{id}"), answers_question(id))),
+        );
+        let payload = self.side_by_side(&read, &ids);
+        let judgment = judge(self.state, self.sender, payload, questions).await?;
+        let picked = |id: &str| {
+            let share = |name: &str| match judgment.answers.get(name) {
+                Some(Answer::Choice { probabilities, .. }) => {
+                    probabilities.get(id).copied().unwrap_or(0.0)
+                }
+                _ => 0.0,
+            };
+            (share("pick") + share("pick_rev")) / 2.0
+        };
+        let noul = |name: &str| match judgment.answers.get(name) {
+            Some(Answer::Noul { noul }) => *noul,
+            _ => 0.0,
+        };
+        let (broad, some) = (noul("broad"), 1.0 - picked("__none__"));
+        // Each row with its place in the order and what it is held to.
+        let mut rows: Vec<(f64, f64, RankedItem)> = read
+            .into_iter()
+            .zip(&ids)
+            .map(|(mut row, id)| {
+                let place = picked(id) + overview_bonus(broad, self.landed, &row.item.category_id);
+                let answers = noul(&format!("ans_{id}"));
+                let first = first_reading(row.relevance, row.directness);
+                row.score = answers;
+                row.role = settled_role(answers).into();
+                (place, (answers + first + broad + some) / 4.0, row)
+            })
+            .collect();
+        // Rows the choice cannot tell apart keep the first pass's order.
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let line = if retry { RETRY_LINE } else { ANSWER_LINE };
+        let held = !at_least(rows[0].1, line);
+        let mut items: Vec<RankedItem> = rows.into_iter().map(|(_, _, row)| row).collect();
+        // The answer is never a mere reference, however the readings split.
+        if !held && items[0].role == "reference" {
+            items[0].role = "alternative".into();
+        }
+        items.extend(rest.into_iter().map(unread));
+        Ok((items, held))
+    }
+
+    /// A search about to hold looks once more: the decision model picks
+    /// straight from the questions filed in scope ([`Self::direct_items`]), and
+    /// what it finds is ranked like the first pool and read by the second look
+    /// beside the six already read. It rescues the request that shares no words
+    /// with its answer and was routed elsewhere. `None` keeps the hold.
+    async fn look_again(
+        &self,
+        first: Vec<RankedItem>,
+        inside: impl Fn(&str) -> bool,
+    ) -> Result<Option<Found>, Error> {
+        let mut found = first;
+        found.truncate(SETTLE_ITEMS);
+        let extra: Vec<Item> = self
+            .direct_items(inside)
+            .await?
+            .into_iter()
+            .filter(|item| found.iter().all(|row| row.item.id != item.id))
+            .collect();
+        if extra.is_empty() {
+            return Ok(None);
+        }
+        found.extend(
+            rank(
+                self.state,
+                self.query,
+                self.context,
+                extra,
+                self.landed.first().map(String::as_str),
+                SETTLE_ITEMS,
+                self.sender.clone(),
+            )
+            .await?,
+        );
+        found.sort_by(best_first);
+        let (found, held) = self.settle(found, true).await?;
+        if held {
+            return self.answered_between(&found, found.len()).await;
+        }
+        Ok(Some(Found {
+            items: found,
+            whole: true,
+        }))
+    }
+
+    /// Whether a request about to be held asks for several things, and what the
+    /// first `read` rows answer of it. When they answer all of it between them,
+    /// the two answers lead, each scored on its own part. When one of them is
+    /// sure of one part only, it leads as an `alternative`: worth more than a
+    /// hold, and not to be sent as if it were the whole. `None` keeps the hold.
+    ///
+    /// The second look puts one item against the whole request, and to "would
+    /// the request be fully answered?" each half of the answer to a two-part
+    /// request says no: the search held with both answers in hand. It is asked
+    /// apart, and only here, so that a search that answers does not change.
+    async fn answered_between(
+        &self,
+        items: &[RankedItem],
+        read: usize,
+    ) -> Result<Option<Found>, Error> {
+        let (seen, rest) = items.split_at(read);
+        if seen.is_empty() {
+            return Ok(None);
+        }
+        let ids = labels(read);
+        let mut questions = BTreeMap::from([
+            ("several".to_string(), several_question()),
+            (
+                "covered".to_string(),
+                Question {
+                    kind: "noul".into(),
+                    instructions: "Taken together, do the candidates' answers settle everything the current request asks?".into(),
+                    criteria: Some(json!({
+                        "true": "Each separate thing asked is fully answered by at least one candidate, for the same subject and situation",
+                        "false": "At least one thing asked is answered by no candidate, or only by one about another subject, condition or step",
+                    })),
+                },
+            ),
+        ]);
+        questions.extend(
+            ids.iter()
+                .map(|id| (format!("part_{id}"), part_question(id))),
+        );
+        let judgment = judge(
+            self.state,
+            self.sender,
+            self.side_by_side(seen, &ids),
+            questions,
+        )
+        .await?;
+        let noul = |name: &str| match judgment.answers.get(name) {
+            Some(Answer::Noul { noul }) => *noul,
+            _ => 0.0,
+        };
+        if !at_least(noul("several"), COVERED) {
+            return Ok(None);
+        }
+        // How surely each row answers the first and the second thing asked.
+        let parts: Vec<(f64, f64)> = ids
+            .iter()
+            .map(|id| match judgment.answers.get(&format!("part_{id}")) {
+                Some(Answer::Choice { probabilities, .. }) => {
+                    let p = |key: &str| probabilities.get(key).copied().unwrap_or(0.0);
+                    (p("first") + p("all"), p("second") + p("all"))
+                }
+                _ => (0.0, 0.0),
+            })
+            .collect();
+        let first: Vec<f64> = seen
+            .iter()
+            .map(|row| first_reading(row.relevance, row.directness))
+            .collect();
+        if !at_least(noul("covered"), COVERED) {
+            let Some(lead) = sure_half(&parts, &first) else {
+                return Ok(None);
+            };
+            let mut items = items.to_vec();
+            items[..=lead].rotate_right(1);
+            // Nothing here answers the request, so nothing is recommended.
+            for (place, row) in items.iter_mut().enumerate() {
+                if place == 0 || row.role == "recommended" {
+                    row.role = "alternative".into();
+                }
+            }
+            return Ok(Some(Found {
+                items,
+                whole: false,
+            }));
+        }
+        let mut found: Vec<RankedItem> = Vec::with_capacity(items.len());
+        for (place, index) in part_order(&parts, &first).into_iter().enumerate() {
+            let mut row = seen[index].clone();
+            if place < 2 {
+                row.score = parts[index].0.max(parts[index].1);
+                row.role = settled_role(row.score).into();
+            }
+            found.push(row);
+        }
+        if found[0].role == "reference" {
+            found[0].role = "alternative".into();
+        }
+        found.extend(rest.iter().cloned());
+        Ok(Some(Found {
+            items: found,
+            whole: true,
+        }))
+    }
+
+    /// What the evaluator reads when candidates stand side by side: the request
+    /// and each candidate's question and answer under its letter.
+    fn side_by_side(&self, rows: &[RankedItem], ids: &[String]) -> Value {
+        let candidates: Vec<Value> = rows
+            .iter()
+            .zip(ids)
+            .map(|(row, id)| {
+                json!({
+                    "id": id,
+                    "question": shown_question(&row.item),
+                    "answer": clip_chars(&row.item.answer, SETTLE_ANSWER_CHARS),
+                })
+            })
+            .collect();
+        json!({
+            "conversation": render_context(self.query, self.context),
+            "current_request": self.query,
+            "candidates": candidates,
+        })
+    }
+
+    /// The items the decision model picks by their questions alone, best first
+    /// (see [`DIRECT_ITEMS`]). Every item it reads is a candidate it could have
+    /// named, whatever its node or its words.
+    async fn direct_items(&self, inside: impl Fn(&str) -> bool) -> Result<Vec<Item>, Error> {
+        let store = &self.state.store;
+        let scoped =
+            |ids: Vec<String>| -> Vec<String> { ids.into_iter().filter(|id| inside(id)).collect() };
+        let mut items = store.active_in_up_to(
+            &scoped(self.nodes.iter().map(|node| node.id.clone()).collect()),
+            DIRECT_ITEMS + 1,
+        )?;
+        if items.len() > DIRECT_ITEMS {
+            let mut likely: Vec<(&String, f64)> = self
+                .probabilities
+                .iter()
+                .filter(|(id, _)| id.as_str() != "__none__")
+                .map(|(id, p)| (id, *p))
+                .collect();
+            likely.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            items.clear();
+            let mut seen = HashSet::new();
+            for (id, _) in likely.into_iter().take(DIRECT_NODES) {
+                let below = scoped(descendant_ids(self.nodes, id));
+                for item in store.active_in_up_to(&below, DIRECT_NODE_ITEMS)? {
+                    if items.len() < DIRECT_NODE_ITEMS && seen.insert(item.id.clone()) {
+                        items.push(item);
+                    }
+                }
+            }
+            let words = lexical_text(self.query, self.context);
+            let close = word_matches(self.state, &words, DIRECT_WORD_ITEMS, &inside)?;
+            items.extend(close.into_iter().filter(|item| !seen.contains(&item.id)));
+        }
+        let conversation = render_context(self.query, self.context);
+        let entries = items.iter().map(|item| {
+            let question = item.question.trim_matches('\u{200b}');
+            let label = format!(
+                "[{}] {}",
+                node_name(self.nodes, &item.category_id),
+                clip_chars(question, DIRECT_LABEL_CHARS)
+            );
+            (item.id.clone(), label)
+        });
+        let calls = direct_chunks(entries).into_iter().map(|chunk| {
+            let questions = BTreeMap::from([(
+                "direct".to_string(),
+                Question {
+                    kind: "choice".into(),
+                    instructions: DIRECT_RULES.into(),
+                    criteria: Some(options(chunk.into_iter(), Some(DIRECT_CHUNK_NONE))),
+                },
+            )]);
+            let payload = json!({"conversation": &conversation, "current_request": self.query});
+            judge(self.state, self.sender, payload, questions)
+        });
+        let judgments = futures_util::future::try_join_all(calls).await?;
+        let mut picks: Vec<(&String, f64)> = Vec::new();
+        for answer in judgments
+            .iter()
+            .flat_map(|judgment| judgment.answers.values())
+        {
+            if let Answer::Choice { probabilities, .. } = answer
+                && probabilities.get("__none__").copied().unwrap_or(0.0) < DIRECT_NONE
+            {
+                picks.extend(
+                    probabilities
+                        .iter()
+                        .filter(|(id, p)| id.as_str() != "__none__" && **p >= DIRECT_FLOOR)
+                        .map(|(id, p)| (id, *p)),
+                );
+            }
+        }
+        picks.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        Ok(picks
+            .into_iter()
+            .take(DIRECT_PICKS)
+            .filter_map(|(id, _)| items.iter().find(|item| &item.id == id).cloned())
+            .collect())
+    }
+}
+
+const DIRECT_RULES: &str = "요청에 직접 답이 되는 기존 질문 하나를 고르세요. 표현이나 언어가 달라도 같은 내용을 묻는 질문이면 고르세요. 이 목록에 직접 답이 되는 질문이 없으면 __none__을 고르세요.";
+
+const DIRECT_CHUNK_NONE: &str = "이 목록에 요청을 직접 해결할 질문이 없음";
+
+/// The questions to pick from, in lists one choice can read: at most
+/// [`DIRECT_CHUNK`] of them and [`FLAT_MAX_MENU_BYTES`] each.
+fn direct_chunks(entries: impl Iterator<Item = (String, String)>) -> Vec<Vec<(String, String)>> {
+    let mut chunks: Vec<Vec<(String, String)>> = Vec::new();
+    let mut bytes = 0;
+    for (id, label) in entries {
+        let cost = id.len() + label.len() + MENU_ENTRY_FRAMING;
+        match chunks.last_mut() {
+            Some(chunk) if chunk.len() < DIRECT_CHUNK && bytes + cost <= FLAT_MAX_MENU_BYTES => {
+                bytes += cost;
+                chunk.push((id, label));
+            }
+            _ => {
+                bytes = cost;
+                chunks.push(vec![(id, label)]);
+            }
+        }
+    }
+    chunks
+}
+
+/// The letters candidates standing side by side go by: `A`, `B`, …
+fn labels(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|place| char::from(b'A' + place as u8).to_string())
+        .collect()
+}
+
+/// An item's question as the looks show it.
+fn shown_question(item: &Item) -> String {
+    clip_chars(
+        item.question.trim_matches('\u{200b}'),
+        SETTLE_QUESTION_CHARS,
+    )
+}
+
+/// The rows of a request that asks two things, in the order they go out: the
+/// surest answer to either part, the best answer to the other part, then the
+/// rest by how well they answer that other part. Sure is the first pass's
+/// reading plus the probability of answering the part: the choice of one "best
+/// reply" splits its vote between the two answers.
+fn part_order(parts: &[(f64, f64)], first: &[f64]) -> Vec<usize> {
+    let either = |index: usize| first[index] + parts[index].0.max(parts[index].1);
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|&a, &b| either(b).total_cmp(&either(a)));
+    let Some(&lead) = order.first() else {
+        return order;
+    };
+    let other = |index: usize| {
+        let (one, two) = parts[index];
+        first[index]
+            + if parts[lead].0 >= parts[lead].1 {
+                two
+            } else {
+                one
+            }
+    };
+    order[1..].sort_by(|&a, &b| other(b).total_cmp(&other(a)));
+    order
+}
+
+/// The row that surely answers one of the things asked, when none answers more:
+/// sure of its part and of the first pass, both at [`HALF_SURE`].
+fn sure_half(parts: &[(f64, f64)], first: &[f64]) -> Option<usize> {
+    let part = |index: usize| parts[index].0.max(parts[index].1);
+    (0..parts.len())
+        .filter(|&index| at_least(part(index), HALF_SURE) && at_least(first[index], HALF_SURE))
+        .max_by(|&a, &b| {
+            let sure = |index: usize| first[index] + part(index);
+            sure(a).total_cmp(&sure(b)).then(b.cmp(&a))
+        })
+}
+
+/// Whether a request asks several things, from the request alone. A call that
+/// fails says no.
+async fn asks_several(
+    state: &AppState,
+    query: &str,
+    context: &[Value],
+    sender: &Option<mpsc::Sender<Value>>,
+) -> bool {
+    let payload = json!({
+        "conversation": render_context(query, context),
+        "current_request": query,
+    });
+    let questions = BTreeMap::from([("several".to_string(), several_question())]);
+    match judge(state, sender, payload, questions).await {
+        Ok(judgment) => matches!(
+            judgment.answers.get("several"),
+            Some(Answer::Noul { noul }) if at_least(*noul, SEVERAL_ASKED)
+        ),
+        Err(error) => {
+            tracing::warn!("could not ask whether the request asks several things: {error}");
+            false
+        }
+    }
+}
+
+fn several_question() -> Question {
+    Question {
+        kind: "noul".into(),
+        instructions: "Does the current request ask for two or more separate things?".into(),
+        criteria: None,
+    }
+}
+
+/// Which part of the request one candidate answers.
+fn part_question(id: &str) -> Question {
+    Question {
+        kind: "choice".into(),
+        instructions: format!(
+            "Which of the things the current request asks does candidate {id} fully answer?"
+        ),
+        criteria: Some(json!({
+            "first": "the first thing it asks",
+            "second": "the second thing it asks",
+            "all": "everything it asks",
+            "none": "none of them: it is related at most, or about another subject, condition or step",
+        })),
+    }
+}
+
+/// Whether one candidate settles the request, read on its own.
+fn answers_question(id: &str) -> Question {
+    Question {
+        kind: "noul".into(),
+        instructions: format!(
+            "If candidate {id}'s answer were sent as the reply, would the current request be fully answered?"
+        ),
+        criteria: Some(json!({
+            "true": "The answer states what was asked, for the same subject and under the same conditions",
+            "false": "The answer is related but leaves the question asked open, or is about another subject, condition or step",
+        })),
+    }
 }
 
 #[cfg(test)]
@@ -2211,6 +3317,12 @@ mod tests {
             results: crate::cache::ResultCache::default(),
         };
         (dir, state)
+    }
+
+    fn script(state: &AppState, entries: &[&str]) {
+        state
+            .decision
+            .script_choices(entries.iter().map(|entry| entry.to_string()).collect());
     }
 
     fn run_req(query: &str) -> RunRequest {
@@ -2386,10 +3498,9 @@ mod tests {
         // request's words and the ranking says it answers. The search lands
         // where that item is filed, and the trace keeps the route's own verdict.
         let (_dir, state) = fixture_state();
-        // The decision model is unsure, the LLM pin reviews and refuses, and
-        // the ranking keeps its usual scripted scores, which clear the hold line.
-        state.decision.script_choices(vec!["~account".into()]);
-        state.decision.script_llm(Some("__none__".into()));
+        // `__none__` is not the script's first word, so the items keep their
+        // usual scripted scores.
+        script(&state, &["-", "__none__@0.9"]);
         let result = execute(state, run_req("해외 배송이 통관에서 멈췄어요"), None)
             .await
             .unwrap();
@@ -2408,7 +3519,13 @@ mod tests {
     async fn a_menu_shows_the_filed_questions_that_share_the_requests_words() {
         let (_dir, state) = fixture_state();
         let everywhere = |_: &str| true;
-        let matches = word_matches(&state, "해외 배송이 통관에서 멈췄어요", everywhere).unwrap();
+        let matches = word_matches(
+            &state,
+            "해외 배송이 통관에서 멈췄어요",
+            RECALL_ITEMS,
+            everywhere,
+        )
+        .unwrap();
         assert!(!matches.is_empty());
         let hints = filed_hints(&matches);
         let tail = hints
@@ -2424,6 +3541,7 @@ mod tests {
         let only_account = word_matches(
             &state,
             "해외 배송이 통관에서 멈췄어요",
+            RECALL_ITEMS,
             |node| node == "account",
         )
         .unwrap();
@@ -2687,34 +3805,6 @@ mod tests {
         let error = execute(state, run_req("통관"), None).await.unwrap_err();
         assert!(matches!(error, Error::BadRequest(_)), "{error}");
         assert!(error.to_string().contains("Decision API key"));
-    }
-
-    #[tokio::test]
-    async fn llm_failure_falls_back_to_decision_routing() {
-        let (_dir, state) = fixture_state();
-        state.decision.reconfigure(crate::decision::DecisionConfig {
-            llm_base_url: "http://127.0.0.1:9".into(),
-            llm_token: Some("not-a-real-token".into()),
-            llm_model: "unused".into(),
-            ..crate::decision::DecisionConfig::default()
-        });
-        state
-            .decision
-            .script_choices(vec!["orders_tracking".into()]);
-        let result = execute(state, run_req("해외 배송이 통관에서 멈췄어요"), None)
-            .await
-            .unwrap();
-        assert_eq!(result["leaf_id"], "orders_tracking", "{result}");
-        assert_eq!(result["trace"]["router"], "flat");
-        assert!(result["trace"]["score"].as_f64().is_some(), "{result}");
-    }
-
-    #[test]
-    fn llm_route_budget_leaves_room_for_the_ranking() {
-        // A third of the run deadline: enough for a slow model to deliberate
-        // and still leave the ranking time to finish.
-        assert_eq!(llm_route_budget(), run_deadline() / 3);
-        assert!(llm_route_budget() < run_deadline());
     }
 
     #[tokio::test]
@@ -3058,72 +4148,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_doubtful_pick_is_settled_by_the_llm() {
-        // Decision model picks the parent at 0.5; the LLM reads the same menu
-        // and lands on the child. The route is the LLM's, so it carries no
-        // probability.
-        let (_dir, state) = fixture_state();
-        state.decision.script_choices(vec!["~orders".into()]);
-        state.decision.script_llm(Some("orders_tracking".into()));
-        let result = execute(state, run_req("해외 배송이 통관에서 멈췄어요"), None)
-            .await
-            .unwrap();
-        assert_eq!(result["leaf_id"], "orders_tracking", "{result}");
-        assert_eq!(result["trace"]["router"], "llm");
-        assert!(result["trace"]["score"].is_null(), "{result}");
-        let steps = result["trace"]["steps"].as_array().unwrap();
-        assert_eq!(steps.last().unwrap()["node_name"], "llm review");
-        assert_eq!(result["path"][0]["id"], "orders");
-    }
-
-    #[tokio::test]
-    async fn the_llm_review_can_say_nothing_fits() {
-        let (_dir, state) = fixture_state();
-        state.decision.script_choices(vec!["~orders".into()]);
-        state.decision.script_llm(Some("__none__".into()));
-        let result = execute(state, run_req("안드로메다 은하까지의 거리"), None)
-            .await
-            .unwrap();
-        assert!(result["leaf_id"].is_null(), "{result}");
-        assert!(result["items"].as_array().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_confident_pick_never_waits_for_the_llm() {
-        let (_dir, state) = fixture_state();
-        state
-            .decision
-            .script_choices(vec!["orders_tracking".into()]);
-        state.decision.script_llm(Some("account".into()));
-        let result = execute(state, run_req("해외 배송이 통관에서 멈췄어요"), None)
-            .await
-            .unwrap();
-        assert_eq!(result["leaf_id"], "orders_tracking", "{result}");
-        assert_eq!(result["trace"]["router"], "flat");
-    }
-
-    #[tokio::test]
-    async fn a_failed_review_keeps_the_decision_pick() {
-        let (_dir, state) = fixture_state();
-        state.decision.reconfigure(crate::decision::DecisionConfig {
-            llm_base_url: "http://127.0.0.1:9".into(),
-            llm_token: Some("not-a-real-token".into()),
-            llm_model: "unused".into(),
-            ..crate::decision::DecisionConfig::default()
-        });
-        state
-            .decision
-            .script_choices(vec!["~orders_tracking".into()]);
-        let result = execute(state, run_req("해외 배송이 통관에서 멈췄어요"), None)
-            .await
-            .unwrap();
-        assert_eq!(result["leaf_id"], "orders_tracking", "{result}");
-        assert_eq!(result["trace"]["router"], "flat");
-        let steps = result["trace"]["steps"].as_array().unwrap();
-        assert_eq!(steps.len(), 1, "no review step, and nothing asked after it");
-    }
-
-    #[tokio::test]
     async fn an_unsure_pick_also_ranks_what_its_runners_up_hold() {
         // `account` wins at 0.5: the search ranks its item and, next to it, the
         // runners-up `orders` and its child, so a sideways miss keeps the answer
@@ -3247,12 +4271,625 @@ mod tests {
         assert!(!after.iter().any(|e| e["type"] == "cache_hit"));
     }
 
+    /// A first-pass row, filed under `orders` unless said otherwise.
+    fn row(id: &str, relevance: f64, directness: f64) -> RankedItem {
+        let score = first_reading(relevance, directness);
+        RankedItem {
+            item: Item {
+                id: id.into(),
+                category_id: "orders".into(),
+                question: format!("질문 {id}"),
+                answer: format!("답 {id}"),
+                kind: "qa".into(),
+                status: "active".into(),
+                version: 1,
+            },
+            relevance,
+            directness,
+            confidence: None,
+            role: role_for(score).into(),
+            score,
+        }
+    }
+
+    /// The verdict on `rows` when the route landed on `landed`.
+    async fn verdict_on(state: &AppState, rows: Vec<RankedItem>, landed: &[&str]) -> Verdict {
+        let nodes = state.taxonomy().unwrap();
+        let landed: Vec<String> = landed.iter().map(|id| id.to_string()).collect();
+        looker(state, &nodes, &landed).verdict(rows, |_| true).await
+    }
+
+    fn looker<'a>(state: &'a AppState, nodes: &'a [Node], landed: &'a [String]) -> Looker<'a> {
+        static NOWHERE: BTreeMap<String, f64> = BTreeMap::new();
+        Looker {
+            state,
+            nodes,
+            query: "세관에 걸린 소포",
+            context: &[],
+            landed,
+            probabilities: &NOWHERE,
+            several: false,
+            sender: &None,
+        }
+    }
+
+    fn ids(verdict: &Verdict) -> Vec<&str> {
+        verdict
+            .items
+            .iter()
+            .map(|row| row.item.id.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_clear_winner_takes_no_second_look() {
+        let (_dir, state) = fixture_state();
+        script(&state, &["B", "fail:pick"]);
+        let rows = vec![row("1", 0.99, 2.0), row("2", 0.85, 1.4)];
+        let verdict = verdict_on(&state, rows, &[]).await;
+        assert_eq!(verdict.look, "first");
+        assert!(!verdict.abstained);
+        assert_eq!(ids(&verdict), ["1", "2"]);
+        assert_eq!(verdict.items[0].role, "recommended");
+        // Nobody read the other one closely, however well it scored.
+        assert_eq!(verdict.items[1].role, "alternative");
+    }
+
+    #[tokio::test]
+    async fn a_clear_winner_that_answers_one_of_two_things_is_not_recommended() {
+        tokio::time::pause();
+        let (_dir, state) = fixture_state();
+        let nodes = state.taxonomy().unwrap();
+        let mut looker = looker(&state, &nodes, &[]);
+        looker.several = true;
+        let rows = || vec![row("1", 0.99, 2.0), row("2", 0.85, 1.4)];
+        // It leads whatever the reading says and whatever the choice prefers.
+        for (reading, score, role, look) in [
+            ("ans_A=0.2", 0.2, "alternative", "first"),
+            ("ans_A=0.95", 0.95, "recommended", "first"),
+            ("fail:pick", 0.993, "alternative", LOOK_FAILED),
+            ("hang:pick", 0.993, "alternative", LOOK_FAILED),
+        ] {
+            script(&state, &["B", reading]);
+            let verdict = looker.verdict(rows(), |_| true).await;
+            assert!(!verdict.abstained, "{reading}");
+            assert_eq!(ids(&verdict), ["1", "2"], "{reading}");
+            assert_eq!(verdict.items[0].role, role, "{reading}");
+            assert!((verdict.items[0].score - score).abs() < 1e-9, "{reading}");
+            assert_eq!(verdict.look, look, "{reading}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_asks_beside_the_route_and_never_waits() {
+        tokio::time::pause();
+        let (_dir, state) = fixture_state();
+        let query = "해외 배송이 통관에서 멈췄어요";
+        let context = [json!({"role": "user", "text": "안녕하세요"})];
+        for (entry, several) in [
+            ("several=0.95", true),
+            ("several=0.85", false),
+            ("fail:several", false),
+        ] {
+            script(&state, &["orders_tracking", entry]);
+            assert_eq!(
+                asks_several(&state, query, &context, &None).await,
+                several,
+                "{entry}"
+            );
+        }
+        // One that never comes back holds nothing up.
+        script(&state, &["orders_tracking", "hang:several"]);
+        let before = tokio::time::Instant::now();
+        let result = execute(state, run_req(query), None).await.unwrap();
+        assert_eq!(result["leaf_id"], "orders_tracking", "{result}");
+        assert_eq!(before.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn the_second_look_orders_close_candidates() {
+        // Two near-equal candidates: the choice between them settles the order,
+        // and the score says how surely each one answers, not how it was picked.
+        let (_dir, state) = fixture_state();
+        script(&state, &["B", "ans_A=0.95", "ans_B=0.7"]);
+        let rows = vec![row("1", 0.95, 1.9), row("2", 0.94, 1.9)];
+        let verdict = verdict_on(&state, rows, &[]).await;
+        assert_eq!(ids(&verdict), ["2", "1"]);
+        let shown: Vec<(f64, &str)> = verdict
+            .items
+            .iter()
+            .map(|row| (row.score, row.role.as_str()))
+            .collect();
+        assert_eq!(shown, [(0.7, "alternative"), (0.95, "recommended")]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_never_a_reference_and_a_hold_has_nothing_else() {
+        let (_dir, state) = fixture_state();
+        // The four readings clear the line together while the answer's own is
+        // low: the search answers, so its first item is at least worth sending
+        // with a look at it.
+        script(&state, &["A", "ans_A=0.3"]);
+        let verdict = verdict_on(&state, vec![row("1", 0.9, 1.8), row("2", 0.9, 1.8)], &[]).await;
+        assert!(!verdict.abstained);
+        assert_eq!(verdict.items[0].item.id, "1");
+        assert_eq!(verdict.items[0].role, "alternative");
+        // Every candidate reads as no answer: held, whatever the choice says.
+        script(&state, &["__none__"]);
+        let verdict = verdict_on(&state, vec![row("1", 0.9, 1.8), row("2", 0.9, 1.8)], &[]).await;
+        assert!(verdict.abstained);
+        assert!(verdict.items.iter().all(|row| row.role == "reference"));
+    }
+
+    #[tokio::test]
+    async fn an_item_past_the_second_look_keeps_its_first_reading() {
+        let (_dir, state) = fixture_state();
+        script(&state, &["A"]);
+        let rows: Vec<RankedItem> = (1..=8).map(|n| row(&n.to_string(), 0.9, 1.8)).collect();
+        let verdict = verdict_on(&state, rows, &[]).await;
+        assert_eq!(ids(&verdict), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+        for unread in &verdict.items[SETTLE_ITEMS..] {
+            assert!((unread.score - 0.9).abs() < 1e-9, "{}", unread.score);
+            assert_eq!(unread.role, "alternative");
+        }
+        assert!(verdict.items.iter().all(|row| row.score <= 1.0));
+    }
+
+    #[tokio::test]
+    async fn a_second_look_that_fails_or_hangs_leaves_the_first_pass() {
+        tokio::time::pause();
+        let (_dir, state) = fixture_state();
+        for fault in ["fail:pick", "hang:pick"] {
+            script(&state, &["B", fault]);
+            let verdict =
+                verdict_on(&state, vec![row("1", 0.9, 1.8), row("2", 0.8, 1.6)], &[]).await;
+            assert_eq!(verdict.look, LOOK_FAILED);
+            assert_eq!(ids(&verdict), ["1", "2"], "{fault}");
+            assert!(!verdict.abstained);
+            assert_eq!(verdict.items[0].role, "recommended");
+            // The first pass holds by its own line.
+            let verdict = verdict_on(&state, vec![row("1", 0.7, 1.4)], &[]).await;
+            assert!(verdict.abstained);
+            assert_eq!(verdict.items[0].role, "reference");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_last_look_that_fails_or_hangs_keeps_the_hold() {
+        tokio::time::pause();
+        let (_dir, state) = fixture_state();
+        for fault in ["fail:direct", "hang:direct"] {
+            script(&state, &["__none__", fault]);
+            let verdict = verdict_on(&state, vec![row("2", 0.7, 1.4)], &[]).await;
+            assert!(verdict.abstained, "{fault}");
+            assert_eq!(verdict.look, LOOK_FAILED);
+            assert_eq!(ids(&verdict), ["2"]);
+        }
+    }
+
+    /// Three rows under a request that asks two things and that no single row
+    /// answers in full; `more` says what they do between them.
+    async fn two_things_asked(more: &[&str]) -> Verdict {
+        let (_dir, state) = fixture_state();
+        let mut entries = vec!["__none__", "several=0.9"];
+        entries.extend(["part_A=second", "part_B=first", "part_C=second"]);
+        entries.extend(more);
+        script(&state, &entries);
+        let rows = vec![row("1", 0.97, 1.8), row("2", 0.96, 1.8), row("3", 0.9, 1.8)];
+        verdict_on(&state, rows, &[]).await
+    }
+
+    #[tokio::test]
+    async fn a_request_that_asks_two_things_is_answered_by_two_items() {
+        let verdict = two_things_asked(&["covered=0.9"]).await;
+        assert_eq!(verdict.look, "parts");
+        assert!(!verdict.abstained);
+        // One answer for each part leads, though "3" answers the second too.
+        assert_eq!(ids(&verdict), ["1", "2", "3"]);
+        assert!(
+            verdict.items[..2]
+                .iter()
+                .all(|row| row.role == "recommended")
+        );
+        assert_eq!(verdict.items[2].role, "reference");
+    }
+
+    #[tokio::test]
+    async fn half_an_answer_leads_and_is_never_recommended() {
+        // "2" surely answers the first thing, nothing answers the second. Its
+        // own reading would make it, and the one below it, a recommendation.
+        let more = ["covered=0.4", "part_A=none", "ans=0.95", "broad=0"];
+        let (_dir, state) = fixture_state();
+        let mut entries = vec!["__none__", "several=0.9", "part_B=first"];
+        entries.extend(more);
+        script(&state, &entries);
+        let rows = || vec![row("1", 0.97, 1.8), row("2", 0.96, 1.8)];
+        let verdict = verdict_on(&state, rows(), &[]).await;
+        assert_eq!(verdict.look, "half");
+        assert!(!verdict.abstained);
+        assert_eq!(ids(&verdict), ["2", "1"]);
+        assert!(verdict.items.iter().all(|row| row.role == "alternative"));
+        // Without an item sure of its part the search holds.
+        entries.retain(|entry| *entry != "part_B=first");
+        entries.push("part_B=none");
+        script(&state, &entries);
+        assert!(verdict_on(&state, rows(), &[]).await.abstained);
+    }
+
+    #[tokio::test]
+    async fn a_look_at_the_parts_that_fails_or_hangs_keeps_the_hold() {
+        tokio::time::pause();
+        for fault in ["fail:covered", "hang:covered"] {
+            let verdict = two_things_asked(&[fault]).await;
+            assert!(verdict.abstained, "{fault}");
+            assert_eq!(verdict.look, LOOK_FAILED);
+            assert!(verdict.items.iter().all(|row| row.role == "reference"));
+        }
+    }
+
     #[test]
-    fn review_runs_only_on_a_doubtful_pick_with_an_llm() {
-        assert!(review_needed(Some(0.79), true));
-        assert!(!review_needed(Some(LLM_REVIEW_BELOW), true));
-        assert!(!review_needed(Some(0.5), false));
-        assert!(!review_needed(None, true));
+    fn a_half_answer_has_to_be_sure_of_its_part_and_of_the_first_pass() {
+        let first = [0.95, 0.89, 0.92];
+        assert_eq!(
+            sure_half(&[(0.92, 0.0), (0.0, 0.99), (0.0, 0.97)], &first),
+            Some(2)
+        );
+        assert_eq!(
+            sure_half(&[(0.89, 0.0), (0.0, 0.99), (0.5, 0.5)], &first),
+            None
+        );
+        assert_eq!(sure_half(&[], &[]), None);
+    }
+
+    #[test]
+    fn the_two_answers_lead_whatever_else_answers_one_part() {
+        // 0 and 1 answer the first thing, 2 the second and less surely.
+        let parts = [(0.9, 0.0), (0.95, 0.0), (0.0, 0.7)];
+        assert_eq!(part_order(&parts, &[0.9, 0.9, 0.8]), [1, 2, 0]);
+        assert_eq!(part_order(&[(0.0, 0.9)], &[1.0]), [0]);
+        assert!(part_order(&[], &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_search_that_fell_back_is_answered_and_not_remembered() {
+        let (_dir, state) = fixture_state();
+        script(&state, &["orders_tracking", "fail:pick"]);
+        for _ in 0..2 {
+            let events = events_of(&state, "해외 배송이 통관에서 멈췄어요").await;
+            assert!(!events.iter().any(|event| event["type"] == "cache_hit"));
+            let done = events.last().unwrap();
+            assert_eq!(done["type"], "search_done");
+            assert_eq!(done["abstained"], false, "{done}");
+            assert_eq!(done["items"][0]["item"]["category_id"], "orders_tracking");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_about_to_hold_looks_once_more() {
+        let (_dir, state) = fixture_state();
+        let nodes = state.taxonomy().unwrap();
+        // Only the password item was in the pool; item 1 is about customs. The
+        // direct choice names item 1 and the second look puts it first.
+        script(&state, &["1", "A"]);
+        let found = looker(&state, &nodes, &[])
+            .look_again(vec![row("2", 0.3, 0.4)], |_| true)
+            .await
+            .unwrap()
+            .expect("an answer");
+        let order: Vec<&str> = found.items.iter().map(|row| row.item.id.as_str()).collect();
+        assert_eq!(order, ["1", "2"]);
+        // Outside the walk's scope there is nothing to find, and neither is
+        // there when no filed question answers it.
+        for (entries, inside) in [(["1", "A"], "account"), (["__none__", "A"], "")] {
+            script(&state, &entries);
+            let found = looker(&state, &nodes, &[])
+                .look_again(vec![row("2", 0.3, 0.4)], |node| {
+                    inside.is_empty() || node == inside
+                })
+                .await
+                .unwrap();
+            assert!(found.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_line_after_the_last_look_is_higher() {
+        // The mean of 0.9, 0.6, 0.9 and 0.1 lies between the two lines.
+        let (_dir, state) = fixture_state();
+        script(&state, &["A@0.1", "__none__@0.9"]);
+        let nodes = state.taxonomy().unwrap();
+        let looker = looker(&state, &nodes, &[]);
+        let rows = || vec![row("1", 0.6, 1.2)];
+        assert!(!looker.settle(rows(), false).await.unwrap().1);
+        assert!(looker.settle(rows(), true).await.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn past_what_one_question_lists_the_last_look_reads_the_likely_items() {
+        let (_dir, state) = fixture_state();
+        for n in 0..DIRECT_ITEMS {
+            let question = format!("비밀번호 문의 {n}");
+            state
+                .store
+                .upsert("account", &question, "답", "qa", None, None, true)
+                .unwrap();
+        }
+        script(&state, &["1"]);
+        let nodes = state.taxonomy().unwrap();
+        let likely = BTreeMap::from([("orders".to_string(), 0.4), ("account".to_string(), 0.3)]);
+        let mut looker = looker(&state, &nodes, &[]);
+        looker.query = "where is my parcel";
+        let picked = looker.direct_items(|_| true).await.unwrap();
+        assert!(picked.is_empty(), "no word and no likely node leads to it");
+        looker.probabilities = &likely;
+        let picked = looker.direct_items(|_| true).await.unwrap();
+        assert_eq!(picked[0].id, "1", "filed below the likeliest node");
+        // An item the node's share has no room for still comes in by its words.
+        let last = (DIRECT_ITEMS + 2).to_string();
+        script(&state, &[&last]);
+        assert!(looker.direct_items(|_| true).await.unwrap().is_empty());
+        let words = format!("비밀번호 문의 {}", DIRECT_ITEMS - 1);
+        looker.query = &words;
+        assert_eq!(looker.direct_items(|_| true).await.unwrap()[0].id, last);
+    }
+
+    #[test]
+    fn a_direct_choice_is_split_by_count_and_by_bytes() {
+        let sizes = |count: usize, chars: usize| -> Vec<usize> {
+            let entries = (0..count).map(|n| (n.to_string(), "가".repeat(chars)));
+            direct_chunks(entries).iter().map(Vec::len).collect()
+        };
+        assert_eq!(sizes(450, 20), [200, 200, 50]);
+        let long = sizes(450, 200);
+        assert_eq!(long.iter().sum::<usize>(), 450);
+        assert!(long.iter().all(|items| items * 600 <= FLAT_MAX_MENU_BYTES));
+    }
+
+    #[test]
+    fn only_a_broad_request_at_a_topic_favours_its_overview() {
+        let landed = ["orders".to_string(), "orders_tracking".to_string()];
+        assert_eq!(overview_bonus(0.8, &landed, "orders"), 0.4);
+        // Not for a narrow request, not for what sits below, not at a leaf.
+        assert_eq!(overview_bonus(0.4, &landed, "orders"), 0.0);
+        assert_eq!(overview_bonus(0.8, &landed, "orders_tracking"), 0.0);
+        assert_eq!(overview_bonus(0.8, &landed[..1], "orders"), 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_small_limit_cuts_the_answer_not_the_comparison() {
+        let (_dir, state) = fixture_state();
+        state
+            .store
+            .upsert("orders_tracking", "통관 지연", "답", "qa", None, None, true)
+            .unwrap();
+        // First by the ranking is item 1; the second look prefers the other.
+        script(&state, &["orders_tracking", "B"]);
+        let mut request = run_req("해외 배송이 통관에서 멈췄어요");
+        request.limit = 1;
+        let result = execute(state, request, None).await.unwrap();
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["item"]["question"], "통관 지연", "{result}");
+    }
+
+    #[tokio::test]
+    async fn neither_score_nor_role_rises_down_the_list() {
+        // The choice prefers the item whose own answer reads less sure: a client
+        // that sorts by role and score still finds it first.
+        let (_dir, state) = fixture_state();
+        state
+            .store
+            .upsert("orders_tracking", "통관 지연", "답", "qa", None, None, true)
+            .unwrap();
+        script(&state, &["orders_tracking", "B", "ans_A=0.95", "ans_B=0.7"]);
+        let result = execute(state, run_req("해외 배송이 통관에서 멈췄어요"), None)
+            .await
+            .unwrap();
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items[0]["item"]["question"], "통관 지연", "{result}");
+        for item in &items[..2] {
+            assert_eq!(item["score"], 0.7, "{result}");
+            assert_eq!(item["role"], "alternative", "{result}");
+        }
+        // Only what stands below something weaker is held to it.
+        let mut rows = vec![row("1", 0.9, 1.8), row("2", 0.5, 1.0), row("3", 0.9, 1.8)];
+        rows[0].role = "recommended".into();
+        rows[1].role = "reference".into();
+        rows[2].role = "alternative".into();
+        level(&mut rows);
+        let shown: Vec<(f64, &str)> = rows.iter().map(|r| (r.score, r.role.as_str())).collect();
+        assert_eq!(
+            shown,
+            [(0.9, "recommended"), (0.5, "reference"), (0.5, "reference")]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_event_and_the_cache_agree_on_the_landing() {
+        // The route was not sure of `account` and the answer is filed under
+        // `orders_tracking`: that is where the search landed, in every telling.
+        let (_dir, state) = fixture_state();
+        script(&state, &["~account", "B"]);
+        for cached in [false, true] {
+            let events = events_of(&state, "해외 배송이 통관에서 멈췄어요").await;
+            assert_eq!(events.iter().any(|e| e["type"] == "cache_hit"), cached);
+            let told: Vec<&Value> = events
+                .iter()
+                .filter(|e| e["type"] == "descent_done" || e["type"] == "search_done")
+                .collect();
+            assert_eq!(told.len(), 2, "each said once");
+            for event in told {
+                assert_eq!(event["leaf_id"], "orders_tracking", "{event}");
+                assert_eq!(event["path"][1]["id"], "orders_tracking", "{event}");
+                assert_eq!(event["trace"]["leaf_id"], "account", "{event}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scope_that_holds_nothing_is_held_without_a_failure() {
+        // `orders` alone has no item, and no word leads anywhere inside it.
+        let (_dir, state) = fixture_state();
+        script(&state, &["orders"]);
+        let id = state.store.active_in(&["orders_tracking".into()]).unwrap()[0]
+            .id
+            .clone();
+        state.store.archive_item(&id).unwrap();
+        let mut request = run_req("where is my parcel");
+        request.root = Some("orders".into());
+        for cached in [false, true] {
+            let (tx, mut rx) = mpsc::channel(1024);
+            let result = execute(state.clone(), request.clone(), Some(tx))
+                .await
+                .unwrap();
+            assert_eq!(result["abstained"], true, "{result}");
+            assert!(result["items"].as_array().unwrap().is_empty());
+            let first = rx.recv().await.unwrap();
+            assert_eq!(first["type"] == "cache_hit", cached, "nothing failed");
+        }
+    }
+
+    fn turns(count: usize, chars: usize) -> Vec<Value> {
+        (0..count)
+            .map(|n| json!({"role": "user", "text": format!("{n}:{}", "가".repeat(chars))}))
+            .collect()
+    }
+
+    #[test]
+    fn a_long_conversation_is_cut_to_its_latest_turns() {
+        let short = turns(8, 100);
+        assert_eq!(recent_turns(&short), short, "an ordinary one goes whole");
+        let long = turns(32, 1_200);
+        let kept = recent_turns(&long);
+        assert_eq!(kept.last(), long.last());
+        assert_eq!(
+            kept[..],
+            long[long.len() - kept.len()..],
+            "the latest, in order"
+        );
+        assert!(render_context("질문", &kept).len() <= CONTEXT_MAX_BYTES + 100);
+        // One turn longer than all the room is cut, not dropped.
+        let kept = recent_turns(&turns(1, 30_000));
+        assert!(kept[0]["text"].as_str().unwrap().starts_with("0:가"));
+        assert!(kept[0].to_string().len() <= CONTEXT_MAX_BYTES + 100);
+    }
+
+    #[tokio::test]
+    async fn the_longest_requests_stay_under_the_evaluators_limit() {
+        // The scripted evaluator refuses what the real one would (422). Two
+        // hundred long items, 32 long turns and a question and answer as long
+        // as the API takes: every look still goes through.
+        let (_dir, state) = padded_state(12);
+        for n in 0..200 {
+            let question = format!("{n} {}", "긴".repeat(400));
+            let answer = "답".repeat(3_000);
+            let node = format!("pad_{}", n % 12);
+            state
+                .store
+                .upsert(&node, &question, &answer, "qa", None, None, true)
+                .unwrap();
+        }
+        // The last look finds six more, so the final comparison reads twelve.
+        let found: Vec<String> = (100..110).map(|id| format!("{id}@0.05")).collect();
+        let mut entries = vec!["__none__@0.5"];
+        entries.extend(found.iter().map(String::as_str));
+        script(&state, &entries);
+        let mut request = run_req(&"긴".repeat(8_000));
+        request.context = turns(32, 1_200);
+        let (tx, mut rx) = mpsc::channel(4096);
+        let result = execute(state.clone(), request.clone(), Some(tx))
+            .await
+            .unwrap();
+        assert_eq!(result["abstained"], true);
+        let (mut pool, mut ranked) = (0, 0);
+        while let Ok(event) = rx.try_recv() {
+            match event["type"].as_str() {
+                Some("retrieval_completed") => pool = event["count"].as_u64().unwrap(),
+                Some("candidate_evaluated") => ranked += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(ranked, pool + 10, "the last look ranked what it found");
+        // Asked again it is a cache hit: no look failed on the way.
+        let (tx, mut rx) = mpsc::channel(4096);
+        execute(state.clone(), request, Some(tx)).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap()["type"], "cache_hit");
+
+        script(&state, &["~pad_1"]);
+        let mut request = ingest_request(&"긴".repeat(4_000), &"답".repeat(4_000));
+        request.context = turns(32, 1_100);
+        let result = execute(state, request, None).await.unwrap();
+        assert_eq!(result["trace"]["router"], "file", "{}", result["trace"]);
+    }
+
+    /// Where [`file_compare`] files a Q&A over the mini fixture, from a first
+    /// choice and a scripted comparison.
+    async fn filed(first: &[(&str, f64)], comparison: &[&str]) -> Option<Option<String>> {
+        let (_dir, state) = fixture_state();
+        script(&state, comparison);
+        let nodes = state.taxonomy().unwrap();
+        let pool: Vec<String> = nodes.iter().map(|node| node.id.clone()).collect();
+        let first = first.iter().map(|(id, p)| (id.to_string(), *p)).collect();
+        file_compare(
+            &state,
+            &nodes,
+            &pool,
+            &pool,
+            "Q: q\nA: a",
+            &ingest_request("q", "a"),
+            "",
+            None,
+            &first,
+            &None,
+        )
+        .await
+        .unwrap()
+        .map(|filed| filed.node)
+    }
+
+    #[tokio::test]
+    async fn a_doubtful_filing_is_settled_by_both_readings() {
+        // Alone the comparison leans to `account`; the first choice was sure
+        // enough of `orders` to turn a near-tie back, not a clear one.
+        let first = [("orders", 0.65), ("account", 0.02)];
+        let near = filed(&first, &["account@0.5", "orders@0.4"]).await;
+        assert_eq!(near, Some(Some("orders".into())));
+        let clear = filed(&first, &["account@0.95", "orders@0.02"]).await;
+        assert_eq!(clear, Some(Some("account".into())));
+        // A sure first choice is not compared at all.
+        let sure = filed(&[("orders", FILE_BELOW)], &["account"]).await;
+        assert_eq!(sure, None);
+    }
+
+    #[tokio::test]
+    async fn a_filing_the_contents_doubt_is_refused() {
+        let first = [("orders", 0.5), ("__none__", 0.01)];
+        // The product of both readings keeps the pick; the line on the
+        // comparison's own "none" does not.
+        let doubted = filed(&first, &["orders@0.65", "__none__@0.25"]).await;
+        assert_eq!(doubted, Some(None));
+        let kept = filed(&first, &["orders@0.65", "__none__@0.24"]).await;
+        assert_eq!(kept, Some(Some("orders".into())));
+        let refused = filed(&[("__none__", 0.6), ("orders", 0.1)], &["__none__"]).await;
+        assert_eq!(refused, Some(None));
+    }
+
+    #[tokio::test]
+    async fn a_comparison_that_fails_or_hangs_leaves_the_first_choice() {
+        tokio::time::pause();
+        for (fault, router) in [
+            ("__none__@0.05", "file"),
+            ("fail:file", "flat"),
+            ("hang:file", "flat"),
+        ] {
+            let (_dir, state) = fixture_state();
+            script(&state, &["~orders_tracking", fault]);
+            let result = execute(state, ingest_request("새 질문", "새 답"), None)
+                .await
+                .unwrap();
+            assert_eq!(result["category_id"], "orders_tracking", "{fault}");
+            assert_eq!(result["trace"]["router"], router, "{fault}");
+        }
     }
 
     #[tokio::test]

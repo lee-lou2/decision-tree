@@ -112,7 +112,8 @@ commands
 
 run options
   --router decision|decision_llm|both
-                                    routing configuration (default decision)
+                                    decision_llm saves LLM settings on the same server; it calls
+                                    no LLM, so the two should agree (default decision)
   --variant NAME,...|all            deep, standard, shallow, flat, sparse (default standard)
   --suite search,ingest,contract    suites to run (default all)
   --split dev|test|all              case split (default all)
@@ -130,8 +131,7 @@ run options
   --note TEXT                       free text stored with the run
   --no-history                      do not append to eval/results/history.csv
   --lenient                         run a dataset that fails `validate` (a tree exported from a live server)
-  --no-preflight                    skip the one-case check that the key and LLM work
-  --allow-llm-fallback              skip the check that the LLM review answers
+  --no-preflight                    skip the one-case check that the key works
   --dry-run                         print the plan and stop
 
 credentials (never written to results)
@@ -527,7 +527,7 @@ fn cmd_run(args: &Args) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     if mock == Mock::Off && !args.flag("no-preflight") {
-        preflight(&runtime, &kb, &plan, &creds, timeout, args)?;
+        preflight(&runtime, &kb, &plan, &creds, timeout)?;
     }
     std::fs::create_dir_all(out_dir.join("cells")).map_err(|e| e.to_string())?;
     let mut cells = Vec::new();
@@ -592,15 +592,14 @@ fn cmd_run(args: &Args) -> Result<(), String> {
 
 type Plan = Vec<(Router, Arc<Variant>, Vec<(Case, data::Resolved)>)>;
 
-/// One real search per router before the full run, so a rejected key or a broken
-/// LLM setting stops the run instead of filling it with errors.
+/// One real search per router before the full run, so a rejected key stops the
+/// run instead of filling it with errors.
 fn preflight(
     runtime: &tokio::runtime::Runtime,
     kb: &Arc<Kb>,
     plan: &Plan,
     creds: &Credentials,
     timeout: u64,
-    args: &Args,
 ) -> Result<(), String> {
     let mut checked = HashSet::new();
     for (router, variant, runnable) in plan {
@@ -643,36 +642,6 @@ fn preflight(
                 error.code,
                 error.message
             ));
-        }
-        // The LLM only reviews unsure picks, so a confident preflight case never
-        // calls it: ask it once directly, or a broken LLM setting would leave
-        // the whole `decision_llm` cell quietly decision-model-only.
-        if *router == Router::DecisionLlm && !args.flag("allow-llm-fallback") {
-            let client = decision_tree::decision::DecisionClient::with_config(
-                creds.decision_config(*router),
-            )
-            .map_err(|error| error.to_string())?;
-            let menu: Vec<String> = variant
-                .nodes
-                .iter()
-                .take(12)
-                .map(|node| node.id.clone())
-                .collect();
-            let reviewed = runtime.block_on(client.review(
-                &pick.0.input.query,
-                &pick.0.input.query,
-                &variant.nodes,
-                &menu,
-                true,
-                &HashMap::new(),
-            ));
-            if let Err(error) = reviewed {
-                return Err(format!(
-                    "preflight (decision_llm): the LLM review failed ({error}), so every unsure pick \
-                     would keep the decision model's answer. Check DECISION_EVAL_LLM_BASE_URL/TOKEN/MODEL, or pass \
-                     --allow-llm-fallback."
-                ));
-            }
         }
     }
     Ok(())

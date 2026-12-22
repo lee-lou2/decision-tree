@@ -260,17 +260,29 @@ impl Store {
     /// Active rows in these categories, in id order. Ranking is the decision model's job;
     /// this does not drop rows that fail a lexical overlap check.
     pub fn active_in(&self, categories: &[String]) -> Result<Vec<Item>, crate::error::Error> {
-        if categories.is_empty() {
-            return Ok(Vec::new());
-        }
+        self.active_in_up_to(categories, i64::MAX as usize)
+    }
+
+    /// The first `most` of them: a caller that needs a few rows, or only whether
+    /// there are more than that, never reads a whole branch.
+    pub fn active_in_up_to(
+        &self,
+        categories: &[String],
+        most: usize,
+    ) -> Result<Vec<Item>, crate::error::Error> {
         let connection = self.lock()?;
-        let placeholders = vec!["?"; categories.len()].join(",");
-        let mut statement = connection.prepare(&format!(
+        // The ids travel as one JSON array: a big tree has more nodes than a
+        // statement may bind.
+        let mut statement = connection.prepare(
             "SELECT id,category_id,question,answer,kind,status,version FROM knowledge_items \
-             WHERE status='active' AND category_id IN ({placeholders}) ORDER BY CAST(id AS INTEGER), id"
-        ))?;
+             WHERE status='active' AND category_id IN (SELECT value FROM json_each(?1)) \
+             ORDER BY CAST(id AS INTEGER), id LIMIT ?2",
+        )?;
         let items = statement
-            .query_map(rusqlite::params_from_iter(categories), item_from_row)?
+            .query_map(
+                rusqlite::params![serde_json::to_string(categories)?, most as i64],
+                item_from_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items)
     }
@@ -738,6 +750,33 @@ mod tests {
         let store =
             Store::open(db.to_str().unwrap(), seed.to_str().unwrap()).expect("fixture store opens");
         (dir, store)
+    }
+
+    #[test]
+    fn a_category_read_stops_at_the_rows_asked_for() {
+        let (_dir, store) = open_fixture();
+        for n in 0..5 {
+            store
+                .upsert(
+                    "account",
+                    &format!("질문 {n}"),
+                    "답",
+                    "qa",
+                    None,
+                    None,
+                    true,
+                )
+                .unwrap();
+        }
+        // More categories than one statement may bind (32,766).
+        let mut categories: Vec<String> = (0..40_000).map(|n| format!("gone_{n}")).collect();
+        categories.push("account".into());
+        let all = store.active_in(&categories).unwrap();
+        assert_eq!(all.len(), 6);
+        let two = store.active_in_up_to(&categories, 2).unwrap();
+        assert_eq!(two.len(), 2);
+        assert!(two.iter().zip(&all).all(|(a, b)| a.id == b.id));
+        assert!(store.active_in(&[]).unwrap().is_empty());
     }
 
     #[test]

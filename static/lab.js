@@ -520,7 +520,8 @@ function resultCard(r, extraClass = "") {
   </article>`;
 }
 function showSearchResults(e) {
-  const results = [...(e.items || e.results || [])].sort((a, b) => (b.score || 0) - (a.score || 0));
+  // In the server's order: the first item is the answer.
+  const results = e.items || e.results || [];
   setPanelOpen(true);
   $("panelTitle").textContent = "Results";
   $("panelMeta").textContent = e.abstained
@@ -1038,7 +1039,7 @@ function renderOnboard() {
     body.innerHTML = fieldHtml({ id: "obLoginKey", label: "Password", type: "password" });
   } else if (kind === "decision") {
     $("obTitle").textContent = "Connect a decision model key";
-    $("obDesc").textContent = "Search and ingest need a decision model API key (default: Liquid AI d1.3-ultra). Ranking always uses the decision model. An LLM, configured later, only reviews unsure categories.";
+    $("obDesc").textContent = "Search and ingest need a decision model API key (default: Liquid AI d1.3-ultra). The same model routes, ranks and files.";
     body.innerHTML = fieldHtml({
       id: "obDecisionKey", label: "Decision API key", type: "password",
       placeholder: "Liquid AI API key", value: onboard.data.decisionKey,
@@ -1048,8 +1049,8 @@ function renderOnboard() {
     $("obTitle").textContent = "Optional settings";
     $("obDesc").textContent = "You can skip this and change it later in Settings.";
     body.innerHTML =
-      fieldHtml({ id: "obBaseUrl", label: "LLM base URL (optional)", placeholder: "https://api.openai.com/v1", value: onboard.data.baseUrl }) +
-      fieldHtml({ id: "obToken", label: "LLM token (optional)", type: "password", placeholder: "routes search when a model is set", value: onboard.data.token }) +
+      fieldHtml({ id: "obBaseUrl", label: "LLM base URL (optional, not used by search or ingest)", placeholder: "https://api.openai.com/v1", value: onboard.data.baseUrl }) +
+      fieldHtml({ id: "obToken", label: "LLM token (optional)", type: "password", placeholder: "not used by search or ingest", value: onboard.data.token }) +
       `<div class="field"><label for="obModel">Model (optional)</label>` +
       `<div class="row" style="margin-top:0"><select id="obModel" style="flex:1"></select>` +
       `<button id="obFetchModels" type="button" class="ghost">Fetch</button></div>` +
@@ -1264,12 +1265,12 @@ async function askLogin(site) {
 // --- settings modal ---
 const settingsUI = { tab: "site", data: null };
 
-// Thinking levels the LLM review can ask for. Empty keeps the server default (low).
+// Thinking levels an LLM can be asked for. Saved only: search and ingest call no LLM.
 const EFFORT_LEVELS = ["", "minimal", "low", "medium", "high", "xhigh", "max"];
 function effortOptions(current) {
   const levels = EFFORT_LEVELS.includes(current) ? EFFORT_LEVELS : [...EFFORT_LEVELS, current];
   return levels
-    .map((v) => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${v ? esc(v) : "default (low)"}</option>`)
+    .map((v) => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${v ? esc(v) : "default"}</option>`)
     .join("");
 }
 
@@ -1320,7 +1321,7 @@ function renderSettings() {
       fieldHtml({
         id: "setToken", label: `LLM token${d.llm_token_set ? ` · saved ${esc(d.llm_token_hint || "")}` : ""}`,
         type: "password", placeholder: d.llm_token_set ? "(enter only to change)" : "optional",
-        hint: "Optional. With a base URL and a model, this LLM reviews unsure routes. If the token is missing or the call fails, the decision model's pick stands. Ranking always uses the decision model.",
+        hint: "Optional, and not used by search or ingest: the decision model does all of it.",
       }) +
       `<div class="field"><label for="setModel">LLM model</label>` +
       `<div class="row" style="margin-top:0"><select id="setModel" style="flex:1"></select>` +
@@ -1328,7 +1329,7 @@ function renderSettings() {
       `<div class="hint">A failed fetch clears the list. Only fetched models can be selected.</div></div>` +
       `<div class="field"><label for="setEffort">LLM reasoning effort</label>` +
       `<select id="setEffort">${effortOptions(d.llm_reasoning_effort || "")}</select>` +
-      `<div class="hint">Thinking level sent with each review. Higher is slower; a review that outlasts its time budget is dropped and the decision model's pick stands.</div></div>`;
+      `<div class="hint">Not used by search or ingest.</div></div>`;
     const fetchNow = () => fetchModelsInto(
       $("setModel"),
       $("setBaseUrl").value.trim(),

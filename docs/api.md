@@ -47,7 +47,7 @@ together with a session token. It fails with 400 if a password already exists. T
 | `cancelled` | 499 | The streaming client went away mid-run |
 | `internal_error` | 500 | Server fault |
 | `upstream_error` | 502 | Evaluator call failed. `detail` says when the input looks too large for it |
-| `timeout` | 504 | The run passed `DECISION_TREE_RUN_TIMEOUT_SECS` (default 120). An LLM review gets a third of it; past that the decision model's own pick stands |
+| `timeout` | 504 | The run passed `DECISION_TREE_RUN_TIMEOUT_SECS` (default 120). A look past the first result (below) gets a tenth of it; past that the result before it stands |
 
 - Sessions last 30 days and slide on each call. `POST /api/auth/logout` revokes one.
 - API keys from `POST /api/keys` authenticate the same way but never slide.
@@ -73,7 +73,7 @@ The only endpoint most integrations need.
 | `mode` | `"search"` \| `"ingest"` | `"search"` | Anything else is 400 |
 | `query` | string | `""` | Search text. Falls back to `source` |
 | `question` / `answer` | string | `""` | Ingest payload. Falls back to parsing `source` |
-| `context` | array | `[]` | Prior turns, max 32. Strings or `{"role","text"}` objects |
+| `context` | array | `[]` | Prior turns, max 32. Strings or `{"role","text"}` objects. The model reads the latest 16 KB of them |
 | `start_node` | string \| null | `null` | Optional forced start; unknown id is 400. Must sit under `root` when both are set |
 | `root` | string \| null | `null` | Virtual tree: slash-separated child keys (`products`, `products/products_stock`). Each segment is a **direct child** of the previous node (forest roots at the first step), matched by id then name. Unknown path is 404. Settings and keys ignore this |
 | `beam_width` | int | `3` | 1–5. Accepted and ignored: the level-by-level beam is gone (0.10) |
@@ -89,15 +89,15 @@ Combined text must be 1–8000 characters.
 {
   "query": "my parcel is stuck at customs",
   "leaf_id": "orders_tracking",          // null = outside the tree and no item answers
-  "abstained": false,                    // true = the best item scores below 0.80, answer "I don't know"
+  "abstained": false,                    // true = nothing here answers, say "I don't know"
   "path": [{"id": "orders", "name": "Orders", "probability": null, "confidence": null}],
   "items": [{
     "item": {"id": "1", "category_id": "orders_tracking", "question": "...", "answer": "...",
              "kind": "qa", "status": "active", "version": 1},
-    "relevance": 0.96,                   // Noul: could this be sent as a reply
-    "directness": 1.92,                  // Score 0..2: how directly it answers
-    "role": "recommended",               // >= 0.85 · alternative >= 0.55 · else reference
-    "score": 0.96,                       // relevance * 0.7 + (directness / 2) * 0.3
+    "relevance": 0.96,                   // first pass, 0..1: could this be sent as a reply
+    "directness": 1.92,                  // first pass, 0..2: how directly it answers
+    "role": "recommended",               // recommended · alternative · reference
+    "score": 0.94,                       // 0..1: how surely this item, sent as it is, answers
     "confidence": null
   }],
   "trace": {
@@ -112,34 +112,68 @@ Combined text must be 1–8000 characters.
 }
 ```
 
-Pick the answer by `role`, not by position. When `abstained` is true every item is demoted
-to `reference` — do not answer from them. A `candidate` with `id: null` is the terminal
-choice (`__none__`).
+Read `abstained` first. When it is false **the first item is the answer** and its `role` says
+how to use it. Items come in the order the server settled on, and neither `score` nor `role` rises
+down the list, so sorting by either leaves the answer first.
+
+A request that asks two things gets both answers when both are filed: the first two items answer
+one each, so send every leading `recommended` item, not only the first. When only one of them is
+filed that item leads as an `alternative`, whatever its `score`: it answers half of what was asked.
+Whether a request asks two things is the model's reading, not a guarantee.
+
+| field | meaning |
+|---|---|
+| `abstained` | `true`: no item answers. Every item is then a `reference`; do not answer from them. It is a verdict of its own on the best item, not a line on `score`: no cut on `score` gives the same result |
+| `score` | 0 to 1: how surely this item, sent as it is, answers the request. For the items the second look read (below) it is that look's reading, for the rest the first pass's, `relevance * 0.7 + (directness / 2) * 0.3`. Never above the item ahead of it |
+| `role: recommended` | Send it as it is. The second look read it at 0.80 or more, or it won the first pass by a clear margin |
+| `role: alternative` | Useful, check before sending. A `score` of 0.55 or more. An answer is never less than this; an item the second look did not read, or an answer to only one of the things asked, is never more |
+| `role: reference` | Related, not an answer |
+
+A `candidate` with `id: null` is the terminal choice (`__none__`).
 
 The decision model scores every item in the pool, then `limit` is applied. The pool is every active item
 in the landed subtree, plus two more sources, so an item's `category_id` can differ from
 `leaf_id`:
 
 - when the route was unsure of its pick (chosen probability below 0.9), the items of the
-  two next-best nodes — never the pick's own ancestors or descendants, and only a
-  runner-up's own items when its subtree holds more than 64;
+  four next-best nodes — never the pick's own ancestors or descendants, and only a
+  runner-up's own items, 64 at most, when its subtree holds more than that;
 - always, the 20 active items inside `root` (and `start_node`) that share the most words
   with the request, wherever they are filed.
 
-Every item is scored the same way and held to the same line. The routed node's own items
-win near-ties. `leaf_id: null` means the route refused **and** no item answers: when the
-route refused but a pooled item clears 0.80, the search lands on that item's node
-(`leaf_id`, `path`) and `trace.leaf_id` keeps the route's `null`. An out-of-scope request
-can therefore come back with `leaf_id: null`, `abstained: true`, and a few `reference`
-items; they are not answers. A call carries up to 32 items and 24 KB
-of request, four calls run at a time, and text over 8,000 characters (more than the API
-accepts, so only a row put in the database another way) is cut for the evaluator only (the
-result carries the stored text). `trace.router` says who picked the node:
+The answer is then settled in up to three steps:
+
+1. **First pass.** Every item in the pool is scored the same way, wherever it came from; the
+   routed node's own items win near-ties. An item at 0.95 or more with nothing within 0.15 of
+   it is the answer, and the search is done. When the request asks several things that item is
+   read once more, for its `score` and `role` only.
+2. **Second look.** Otherwise the best six are read side by side with their answers: which one
+   answers best, and does it answer at all. This decides the order and `abstained`. It
+   compares six whatever `limit` asks for.
+3. **Before holding**, two more ways to an answer, asked at once. Does the request ask for two
+   things that two of the six answer between them? Then those two lead, each scored on its own
+   part. And does any other question filed in scope answer it? What that finds is read beside
+   the six, against a higher line. When neither gives a whole answer, an item that surely
+   answers one of the things asked leads alone.
+
+A step that fails or runs out of time costs nothing that was already there: without the second
+look the first pass decides (it answers at 0.80), without the third step the search holds. Such a
+result is not cached.
+
+`leaf_id` is where the search landed: the route's node, or the node the answer is filed under
+when the route was unsure (below 0.8) or had refused. `trace.leaf_id` keeps the route's own
+pick. `leaf_id: null` means the route refused **and** no item answers, so an out-of-scope request
+can come back with `leaf_id: null`, `abstained: true`, and a few `reference` items; they are not
+answers.
+
+A ranking call carries up to 32 items and 24 KB of request, four calls run at a time, and text
+over 8,000 characters (more than the API accepts, so only a row put in the database another way)
+is cut for the evaluator only (the result carries the stored text). `trace.router` says who picked the node:
 
 | `router` | who picked the node | what the trace carries |
 |---|---|---|
-| `flat` (default) | decision model: one choice over the walk's menu, `__none__` included | the choice step's `candidates` carry probabilities and `trace.score` is the chosen probability; per-edge `probability` is null |
-| `llm` | the optional model, reviewing a decision-model pick below 0.8 | an `llm review` step listing the menu it read (with the decision model's probabilities); `trace.score` is null |
+| `flat` (default) | one choice over the walk's menu, `__none__` included | the choice step's `candidates` carry probabilities and `trace.score` is the chosen probability; per-edge `probability` is null |
+| `file` | a doubtful ingest, settled by comparing what the likely nodes hold | a `file compare` and a `file settle` step after the choice; `trace.score` is the probability the two readings give the pick together |
 
 `trace.steps` reads in order:
 
@@ -147,7 +181,8 @@ result carries the stored text). `trace.router` says who picked the node:
 |---|---|---|
 | `coarse map` | the scope is too big for one choice | the decision model's pick over the deepest tree level one choice can name; `reason` says how many branches it opened |
 | the walk's start (`the knowledge root` in a forest) | always | the choice over the menu, with probabilities |
-| `llm review` | a pick below 0.8 and an LLM configured | the model's pick from the same menu |
+| `file compare` | an ingest whose choice was below 0.7 | the likely nodes and how well what each one holds fits the new Q&A |
+| `file settle` | after `file compare` | both readings together, and the pick |
 
 A pick whose subtree did not fit the menu repeats the coarse map and choice inside that
 subtree, so the steps can show two rounds.
@@ -163,8 +198,10 @@ judges meaning even when the request shares no characters with the taxonomy. Opt
 in tree order with `__none__` last. On a search `__none__` is a refusal only at 0.5 or
 more (below that the best node is the pick), and each node also shows the questions
 already filed under it that share the request's words, so the choice sees what a node holds
-and not only what its description says. An ingest gets neither: `__none__` as the pick is
-a 400, and the menu is paths and descriptions only. A walk with
+and not only what its description says. An ingest's menu is paths and descriptions only, and
+`__none__` as the pick is a 400. When its best node is below 0.7 up to sixteen likely nodes are
+compared by the six items each of them holds that are closest to the new Q&A; if "none of these"
+gets 0.25 there, that is a 400 too. A failed comparison leaves the first pick. A walk with
 `start_node` picks inside that subtree only and has no `__none__`. The forest walk can
 abstain, and so can a `root` scope: it walks the root's children as the forest, so
 `leaf_id: null` there means "outside this root". A bigger scope builds the menu from two
@@ -206,9 +243,9 @@ Same request body, `text/event-stream` response, one JSON object per `data:` lin
 | `descent_step` (`status: asking`) | depth, frontiers with candidate children; on the menu choice, `hinted` is how many nodes showed filed questions (0 on an ingest) |
 | `descent_step` (`status: answered`) | the step that chose |
 | `retrieval_completed` | `count`, `category_id` |
-| `candidate_evaluated` | `item_id`, `score`, `role` |
-| `descent_done` | `leaf_id`, `path`, `score`, `trace` |
-| `usage` | one model call: `source` (`decision` or `llm`), `input_tokens`, `output_tokens` (`llm` adds `calls`) |
+| `candidate_evaluated` | `item_id`, `score`, `role`: the first pass's reading, which a later look may overrule |
+| `descent_done` | `leaf_id`, `path`, `score`, `trace`: where the run landed, once, with the same `leaf_id` and `path` as the result that follows |
+| `usage` | one model call: `source` (`decision`), `input_tokens`, `output_tokens` |
 | `cache_hit` | the search was answered from the result cache; `descent_done` and `search_done` follow, no model call |
 | `search_done` | full search result |
 | `ingest_draft` | `item` (includes the draft id and version), `duplicate_ids`, `path`, `trace` |
@@ -258,8 +295,8 @@ Settings and keys need a login session; an API key gets 403.
 | `decision_api_key` | Required. Search, ingest, and ranking use it. `""` clears it; runs then return 400 and `evaluator` becomes `unconfigured` |
 | `decision_base_url` | Optional System One base URL (≤ 200 chars, `http(s)://`). `""` uses the default (`https://api.liquid.ai/decisions`) |
 | `decision_model` | Optional decision model id (≤ 120 chars). `""` uses the default (`d1.3-ultra`) |
-| `llm_base_url` / `llm_token` / `llm_model` | Optional. When all three are set, the model **reviews** every route the decision model is unsure of (chosen probability below 0.8): it reads the same menu the decision model chose from and picks the node, or `__none__` where the walk may abstain. Confident picks never wait for it. Clearing any of the three, or a failed or slow call, keeps the decision model's pick. Item ranking always uses the decision model. The same credentials list models. |
-| `llm_reasoning_effort` | Optional, ≤ 16 characters of letters, digits, `-` or `_`. The thinking level sent as `reasoning_effort` with every LLM review. `""` (the default) sends `low`. Higher levels think longer, so a review can outlast its time budget (a third of the run deadline) and be dropped. A level the endpoint rejects is dropped from the request and logged |
+| `llm_base_url` / `llm_token` / `llm_model` | Optional, and **not used by search or ingest**: the decision model routes, ranks and files, and no saved LLM is called. Saved for `POST /api/llm/models` |
+| `llm_reasoning_effort` | Optional, ≤ 16 characters of letters, digits, `-` or `_`. Not used by search or ingest |
 | `server_key` | Login password, ≥ 6 characters; `""` turns login off (open mode). Stored as an Argon2id hash; a hash from before 0.9 is replaced at the next login |
 
 In the UI, decision-model and LLM settings live under **Settings → Models**. The login password and
@@ -268,7 +305,6 @@ create a second settings store.
 
 `POST /api/llm/models` probes `{base}/v1/models` then `{base}/models` with the supplied or
 stored LLM credentials and saves nothing. The decision API key is never used for this.
-A review calls `{base}/chat/completions` (or `{base}/v1/chat/completions`) with the saved model.
 
 ## `POST /api/seed` — destructive
 
