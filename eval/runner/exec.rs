@@ -87,7 +87,7 @@ pub struct Credentials {
     pub llm_base: String,
     pub llm_token: String,
     pub llm_model: String,
-    /// `reasoning_effort` for the LLM review. Empty means the server default (`low`).
+    /// The saved thinking level.
     pub llm_effort: String,
     pub source: String,
 }
@@ -340,6 +340,8 @@ pub struct IngestStep {
     pub ms: u64,
     #[serde(default)]
     pub cost: Cost,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -430,7 +432,8 @@ struct Events {
     beam_rounds: usize,
     llm_calls: usize,
     pool: Option<usize>,
-    descent_done: Option<Instant>,
+    /// When the last answered step of the route came in.
+    routed: Option<Instant>,
     cost: Cost,
 }
 
@@ -449,7 +452,7 @@ async fn collect(mut rx: mpsc::Receiver<Value>) -> Events {
             Some("retrieval_completed") => {
                 events.pool = value["count"].as_u64().map(|n| n as usize);
             }
-            Some("descent_done") => events.descent_done = Some(Instant::now()),
+            Some("descent_step") => events.routed = Some(Instant::now()),
             Some("usage") => {
                 let tokens = |key: &str| value[key].as_u64().unwrap_or(0);
                 if value["source"] == "llm" {
@@ -503,7 +506,7 @@ async fn call(
     let events = collector.await.unwrap_or_default();
     let ms = started.elapsed().as_millis() as u64;
     let route_ms = events
-        .descent_done
+        .routed
         .map(|done| done.duration_since(started).as_millis() as u64);
     let result = match outcome {
         Ok(Ok(value)) => Ok(value),
@@ -618,6 +621,10 @@ async fn ingest_step(state: &AppState, request: RunRequest, timeout: Duration) -
             out.category = value["category_id"].as_str().map(str::to_string);
             out.path = path_ids(&value["path"]);
             out.router = value["trace"]["router"].as_str().unwrap_or("").to_string();
+            out.steps = value["trace"]["steps"]
+                .as_array()
+                .map(|steps| steps.iter().map(step_summary).collect())
+                .unwrap_or_default();
             out.item_id = value["item_id"].as_str().map(str::to_string);
             out.version = value["version"].as_i64().unwrap_or(0);
             out.published_id = value["published_id"].as_str().map(str::to_string);
@@ -698,16 +705,6 @@ impl Engine {
                     client.script_choices(vec!["__none__".into()]);
                 } else if mock == Mock::Abstain {
                     client.script_choices(vec!["__none__".into(), "__stop__".into()]);
-                } else if settings.router == Router::DecisionLlm {
-                    // Decision model is scripted unsure of the right node, so the LLM reviews
-                    // every pick and the pinned answer is the one that lands.
-                    client.script_choices(
-                        oracle_script(variant, node)
-                            .into_iter()
-                            .map(|id| format!("~{id}"))
-                            .collect(),
-                    );
-                    client.script_llm(Some(node.unwrap_or("__none__").to_string()));
                 } else {
                     client.script_choices(oracle_script(variant, node));
                 }
@@ -841,8 +838,17 @@ async fn run_contract(
     })
 }
 
+/// What every filing case starts from: the seed, a database already filled with
+/// it, and that database's word index. Copying them is far cheaper than seeding
+/// thousands of rows again.
+struct Filled {
+    seed: PathBuf,
+    db: PathBuf,
+    recall: decision_tree::recall::Cache,
+}
+
 async fn run_ingest(
-    seed: &Path,
+    filled: &Filled,
     db: &Path,
     variant: &Variant,
     case: &Case,
@@ -850,7 +856,11 @@ async fn run_ingest(
     settings: &Settings,
 ) -> Result<IngestOut, String> {
     let started = Instant::now();
-    let engine = Engine::open(db, seed, settings)?;
+    std::fs::copy(&filled.db, db).map_err(|e| e.to_string())?;
+    let mut engine = Engine::open(db, &filled.seed, settings)?;
+    engine.recall = filled
+        .recall
+        .fork((engine.store.generation(), variant.nodes.len()));
     let state = engine.state(settings, variant, resolved.node.as_deref(), "ingest")?;
     let mut out = IngestOut {
         rows_before: row_count(&engine.store),
@@ -951,7 +961,22 @@ pub async fn run_cell(input: CellInput) -> Result<Vec<Record>, String> {
         &settings,
     )?);
     check_ids(&engine.store, &variant)?;
-    let seed: Arc<PathBuf> = Arc::new(seed);
+    let template = workdir.path().join("template.db");
+    rusqlite::Connection::open(workdir.path().join("search.db"))
+        .and_then(|db| db.execute("VACUUM INTO ?1", [template.to_string_lossy().as_ref()]))
+        .map_err(|e| format!("template: {e}"))?;
+    let recall = decision_tree::recall::Cache::default();
+    if cases.iter().any(|(case, _)| case.kind == "ingest") {
+        let items = engine.store.active_items().map_err(|e| e.to_string())?;
+        recall.get_or_build((0, variant.nodes.len()), || {
+            Ok::<_, String>(decision_tree::recall::Index::build(&variant.nodes, &items))
+        })?;
+    }
+    let filled = Arc::new(Filled {
+        seed,
+        db: template,
+        recall,
+    });
     let dir: Arc<PathBuf> = Arc::new(workdir.path().to_path_buf());
     let total = cases.len() * settings.repeat.max(1);
     let done = Arc::new(AtomicUsize::new(0));
@@ -966,8 +991,8 @@ pub async fn run_cell(input: CellInput) -> Result<Vec<Record>, String> {
                 settings.clone(),
                 engine.clone(),
             );
-            let (seed, dir, done, gate, label) = (
-                seed.clone(),
+            let (filled, dir, done, gate, label) = (
+                filled.clone(),
                 dir.clone(),
                 done.clone(),
                 gate.clone(),
@@ -1001,8 +1026,11 @@ pub async fn run_cell(input: CellInput) -> Result<Vec<Record>, String> {
                     "ingest" => {
                         let db = dir.join(format!("ingest-{}-{repeat}.db", case.id));
                         record.ingest = Some(
-                            run_ingest(&seed, &db, &variant, &case, &resolved, &settings).await?,
+                            run_ingest(&filled, &db, &variant, &case, &resolved, &settings).await?,
                         );
+                        for tail in ["", "-wal", "-shm"] {
+                            let _ = std::fs::remove_file(format!("{}{tail}", db.display()));
+                        }
                     }
                     _ => {
                         record.contract = Some(

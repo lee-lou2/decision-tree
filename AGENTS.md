@@ -10,9 +10,11 @@ HTTP details live in [`docs/api.md`](docs/api.md) and [`static/openapi.json`](st
 A hierarchical knowledge service. One Rust process serves the HTTP API and the web UI.
 There are two operations, and they are the same descent:
 
-- `search` — walk the tree with the full context, then rank the items under the selected
-  node together with the items that share the request's words.
-- `ingest` — walk the same tree, then draft or publish a Q&A there.
+- `search` — walk the tree with the full context, rank the items under the selected node
+  together with the items that share the request's words, then read the best few side by
+  side to settle which one answers and whether any does.
+- `ingest` — walk the same tree, compare the likely nodes by what they hold when the pick is
+  doubtful, then draft or publish a Q&A there.
 
 There is no `classify` mode; `search` already returns `leaf_id` and `path`.
 There is no Python. The port is 8768.
@@ -54,6 +56,7 @@ and `docs/api.md` in the same commit; a test asserts the path set matches the ro
 ```
 POST /api/run {mode: search|ingest, root?}
   → search asked before against the same store and settings generation → cached result
+  → search: engine::asks_several, one small call beside everything up to step 1
   → engine::flat_route   the walk's menu + __none__, one decision-model choice
         menu = every node in scope when one choice can name them (≤ 254 nodes, ≤ 74 KB)
              = else engine::recall_menu: a coarse decision-model choice over the deepest tree level
@@ -61,18 +64,27 @@ POST /api/run {mode: search|ingest, root?}
         each node also shows the questions already filed under it that share the
         request's words (engine::filed_hints)
   → search only: `__none__` below 0.5 is not a refusal, the best node is the pick
-  → pick < 0.8 and an LLM configured → engine::llm_review: the LLM picks from the same menu
-    pick whose subtree was cut from the menu → the walk repeats inside that pick
+  → a pick whose subtree was cut from the menu → the walk repeats inside that pick
   → leaf or __none__
   → search: pool = that subtree
-                 + the two runners-up when the pick was < 0.9
+                 + the four runners-up when the pick was < 0.9
                  + the 20 items in scope that share the most words with the request
-        rank the pool with Noul/Score, assign roles
-        (items ON the chosen node win near-ties against the rest — the walk already
-        picked that level of specificity; `LEVEL_BONUS` in `src/engine.rs`)
-        best item < 0.80 → abstained
-        route said __none__ but an item answers → the search lands on that item's node
-  → ingest: upsert as draft, or publish when auto_publish is true
+        1. rank the pool with Noul/Score, one item at a time
+           (items ON the chosen node win near-ties against the rest — the walk already
+           picked that level of specificity; `LEVEL_BONUS` in `src/engine.rs`)
+           best ≥ 0.95 and 0.15 ahead → that is the answer
+           (several things asked → Looker::read_whole: its role from the second look)
+        2. else Looker::settle: the best six side by side → their order, answer or hold
+        3. about to hold → both at once
+           Looker::answered_between: two things asked → two items that answer one
+           each, or one that surely answers one of them (leads as an `alternative`)
+           Looker::look_again: pick straight from the filed questions, rank what it
+           finds, settle once more at a higher line
+        answered, and the route was < 0.8 or said __none__ → land on the answer's node
+  → ingest: pick < 0.7 → file_compare: the likely nodes by what they hold → node or refusal
+            upsert as draft, or publish when auto_publish is true
+  a look (2, 3, file_compare) that fails or outlasts a tenth of the run deadline
+  leaves the result before it
 ```
 
 The route is **one decision-model choice** (`flat_route`):
@@ -116,21 +128,12 @@ The route is **one decision-model choice** (`flat_route`):
   brings its ancestors; the menu is in tree order. A pick whose subtree did not fit the
   menu has only been seen from above, so the walk repeats inside it (the pick stays a
   candidate) — one level deeper each round, so it ends.
-- With `llm_base_url`, `llm_token`, and `llm_model` all set, a pick below
-  `LLM_REVIEW_BELOW` (0.8) is **reviewed by the LLM** (`llm_review` → `DecisionClient::review`):
-  the one-shot prompt over the **same menu, in tree order, with the same filed questions**.
-  Not just the top candidates: shown only those, best first, the model agrees with the
-  decision model's mistakes (93% route accuracy on the golden queries against 97% with the
-  whole menu). Confident picks never wait for it. The review gets a third of
-  `DECISION_TREE_RUN_TIMEOUT_SECS`; a failed or slow one keeps the decision model's pick.
-  The prompt says what `__none__` is for (a request the tree does not cover), because
-  "belongs to no node" was read as "no node names exactly this" and refused requests the
-  tree covers. The call sends `reasoning_effort` from `llm_reasoning_effort` (default `low`);
-  a higher level thinks longer, so measure it against that budget before raising it.
-  `trace.router` is `llm` when the review decided, and every review leaves an `llm review`
-  log line (the decision model's pick, the LLM's, whether it changed, milliseconds).
+- **No LLM is called.** The LLM settings are still saved, and `POST /api/llm/models` still
+  lists models, but nothing reads them on a search or an ingest. The review of unsure picks
+  that used them is gone: `settle` and `file_compare` answer the same doubt with the decision
+  model, better and faster (see the table below).
 - **A search ranks more than the routed subtree.** The pool also holds
-  - the items of the two next-best nodes when the pick was below `RESCUE_BELOW` (0.9)
+  - the items of the four next-best nodes when the pick was below `RESCUE_BELOW` (0.9)
     (`RESCUE_NODES`; never the pick's own ancestors or descendants, and only a runner-up's
     own items when its subtree holds more than `RESCUE_MAX_ITEMS`, 64), and
   - the `RECALL_ITEMS` (20) items in scope that share the most words with the request,
@@ -138,26 +141,73 @@ The route is **one decision-model choice** (`flat_route`):
   Most misses are sideways (a sibling, another branch): the answer is filed one node over
   from where its description points. On a private tree the answer was among the results for
   82% of answerable requests with the routed subtree alone and for 95% with the pool.
-  Every item is ranked the same way and held to the same line; none needs a higher score
-  for having come from outside.
+  Every item is ranked the same way; none needs a higher score for having come from outside.
+- **The answer is settled apart from the ranking** (`Looker` in `src/engine.rs`). The first
+  pass reads each item on its own, in a crowd of look-alikes, which is good for finding the
+  few that matter and poor for telling them apart. `settle` puts the best six side by side
+  with their answers in one call: a choice between them, asked in both orders (the evaluator
+  leans toward what it reads first), settles the order. Whether to answer is a separate
+  verdict, because a choice always has a winner: the mean of four readings that err
+  differently — the answer read on its own, the first pass, how broad the request is, and
+  that the choice did not say "none of them" — against `ANSWER_LINE` (0.60). A broad request
+  that landed on a topic with branches below it favours that topic's own items
+  (`OVERVIEW_BONUS`).
+- **A request that asks two things is answered by two items** (`answered_between`). One item
+  against the whole request is only ever half an answer, so the second look held with both
+  halves in hand. Asked only when it is about to hold, so that a search that answers does not
+  change: whether the request asks for several things, whether the six cover them between them
+  (`COVERED`), and which part each one answers. The two answers lead, each scored on its own part.
+- **Half an answer is an `alternative`, not `recommended`.** It is worth more than a hold and must
+  not go out by itself.
+  - About to hold with one part surely answered (`HALF_SURE`): that item leads as an
+    `alternative`.
+  - A clear first-pass winner skips the second look, which is what reads whether it answers *all*
+    of the request. So every search asks beside its route whether the request asks several
+    things (`asks_several`, `SEVERAL_ASKED`), a call nothing waits for, and only then is the
+    winner read once more (`read_whole`). Its place and the answer stay; its role may drop.
+- **A search about to hold looks once more** (`look_again`). The decision model picks straight
+  from the questions filed in scope, whatever their node or words; what it finds is ranked and
+  settled like the rest, against a higher line (`RETRY_LINE`, 0.65).
+- **`score` and `role` say how surely an item answers, not where it stands.** `score` is 0 to 1
+  for every item: the second look's reading of that one answer, or the first pass's for an
+  item the second look did not read. `abstained` is its own verdict; no line on `score`
+  reproduces it. The first item of an answered search is never a `reference`.
+- **A doubtful filing is compared by what the nodes hold** (`file_compare`). Twin nodes carry
+  near-identical descriptions; what tells them apart is the items inside. The eight likeliest
+  nodes and those of the eight closest items each show the six items they hold that are
+  closest to the new Q&A, answers included, asked in both orders and multiplied with the first
+  choice. "None of these" at `FILE_REFUSE` (0.25) refuses the filing. `trace.router` is
+  `file` then, with a `file compare` and a `file settle` step.
+- **A look never costs what was already there.** Each one runs inside `within`: past its
+  budget (a tenth of `DECISION_TREE_RUN_TIMEOUT_SECS`) or on an error it logs a warning and the
+  result before it stands — the first pass's own verdict (`HOLD_BELOW`), the hold, the first
+  pick. Such a search is not cached, and its `run` line says `look=failed`.
 - **A refusal is checked against the items.** When the route says `__none__`, the word
-  matches are still ranked. If one clears the hold line the search lands on that item's
-  node (`leaf_id`, `path`); `trace.leaf_id` keeps the route's own verdict. If none does,
-  `leaf_id` stays `null`.
+  matches are still ranked and settled. If one answers, the search lands on that item's
+  node (`leaf_id`, `path`), as it does when the route was unsure (`LANDING_BELOW`, 0.8);
+  `trace.leaf_id` keeps the route's own verdict. If none does, `leaf_id` stays `null`.
+  `descent_done` is sent once the landing is final, so every event and a cached answer say
+  the same `leaf_id`.
+- **Requests are sized before they are sent.** The evaluator refuses more than 250,000 bytes
+  or 65,536 tokens. `execute` keeps the latest 16 KB of the conversation
+  (`CONTEXT_MAX_BYTES`), every list is cut by count and by bytes, and the scripted evaluator
+  refuses what the real one would, so a test catches a call that can grow too big.
 - A decision API key is required. Search and ingest return 400 without one.
   `GET /api/health` → `evaluator` is `decision` or `unconfigured`. That field is the ranker,
   not which router ran.
 - Item **ranking** always uses the decision model, over every active item in the pool, in batches of up to
   32 items and 24 KB (`RANK_BATCH`, `RANK_BATCH_BYTES`), four calls at a time, in order.
 - Nothing routes or ranks by word overlap. BM25 only proposes: menu entries, the questions
-  a node shows, and candidates for the pool. The decision model (or the LLM) makes every decision. The
+  a node shows, and candidates for the pool and the filing comparison. The decision model makes every decision. The
   level-by-level beam is gone (0.10): it lost a leaf as soon as one level guessed wrong,
   and the coarse map made it unreachable. `beam_width` is accepted and ignored.
 - Every model call leaves a `usage` event on the run's stream (`source`, `input_tokens`,
   `output_tokens`); the eval runner reads its cost from them.
 - Every finished run leaves one `run` log line: mode, root, where it landed, the route's
-  probability, pool size, `abstained`, the top item and its score, milliseconds, and the
-  first 200 characters of the request (`DECISION_TREE_LOG_QUERIES=0` leaves the text out). That
+  probability, pool size, which look settled it (`first`, `second`, `parts`, `last`, `half` or
+  `failed`),
+  `abstained`, the top item and its score, milliseconds, and the first 200 characters of the
+  request (`DECISION_TREE_LOG_QUERIES=0` leaves the text out). That
   line is what this server knows about how it is used; without it nothing here can be
   measured against real requests.
 - A search is cached (`AppState.results`, 1,024 results, 10 minutes) under its text,
@@ -170,7 +220,8 @@ The route is **one decision-model choice** (`flat_route`):
 
 A search can afford to be generous and an ingest cannot: a search's route is checked by the
 ranking that follows, and a wrong landing still finds the answer in the pool. An ingest's
-route *is* the result. So three things are a search's alone, each measured both ways:
+route *is* the result. So three things are a search's alone, each measured both ways (what an
+ingest has instead is the comparison of what the likely nodes hold):
 
 | | search | ingest |
 |---|---|---|
@@ -192,6 +243,30 @@ paired run on all three sets.
 | A score floor for items the route did not pick (0.75) | Dropped one right answer in six on the private tree |
 | 40 word matches instead of 20 | No better; more look-alikes to rank |
 
+The rows below are from the 2026-12 accuracy work: 3,643 development searches (2,558 on the
+1,902-node benchmark, 479 on a private tree, 303 golden, 303 golden `sparse`) and 1,255 filings,
+paired
+(`+` gained, `−` lost).
+
+| Idea | What happened |
+|---|---|
+| An LLM reviewing unsure routes | Searches 91.8% → 91.9%, filings 94.5% → 95.1%, for seconds of tail latency. On 914 searches of a private tree nobody had tuned on 83.4% → 83.5%. The looks that replaced it gave 95.8% and 97.3% |
+| An LLM breaking the second look's close calls, or voting on a filing | +16/−6 (p=.053), nothing on unseen requests (+5/−4); +7/−6 on unseen filings |
+| Asking the route again, shuffled or repeated, and averaging | The same request gets the same answer; shuffled orders moved nothing (landing 89.6% → 87.9–88.8%) |
+| Multiplying the coarse map into the final choice, or summing parents and children | Landing 87.1% → 82.5%; −1.7 on the private tree |
+| Running the likeliest nodes against each other before the ranking | +49/−16 alone, +19/−18 once the second look is there |
+| Scanning every node in eight parallel lists | +12/−8 for 2.6 times the tokens |
+| Naming the children on the coarse map | +15/−8 (p=.21) for 22% more tokens |
+| Fusing route probability and first-pass scores into a better first order | +16/−18: the second look sets the order anyway |
+| Three wordings and seven weights for the hold instead of one wording and equal weights | +19/−22 |
+| The hold without "is the request broad" | +10/−27 (p=.01): the strict reading refuses an overview sent for a broad request |
+| Rewriting the rules or the descriptions of a tidy tree | Filings −4.0 to −6.5 on the 1,902-node benchmark |
+| Three separate guards against a filing from outside the tree | 93.6% refused against 93.3% with the one line on the comparison's "none" (both at the 0.15 of the time) |
+| That line at 0.15 instead of 0.25 | Refused 55 of 1,784 made-up filings that belong in the tree against 21, most of them announcements and event notices, for 8 more of 331 from outside |
+| BM25 in the filing score | +5/−4, and it breaks invariant 11 |
+| Reading "it sets you right" and "check it there" as answers before a hold (`covered` reworded, line 0.6, one-part requests too) | +28/−1 on the sets it was made on. On 914 unseen questions about the private tree it brought back none and answered 15 with nothing filed: 93.7% → 92.0% (92.8% at a line of 0.7) |
+| An LLM reading the three best items before a hold | Brings back 65–87% of the wrong holds (102 of 117 in development, 41 of 63 and 11 of 14 on unseen new fields), and answers 49 of 173 right holds on unseen questions about the private tree: 29 of those replies fit, 17 in part, 3 not at all |
+
 ### Evaluator limits & threshold calibration
 
 Measured against the live System One API. Each limit was a 502 on every search before it was
@@ -202,23 +277,32 @@ made a constant.
   (`decision.base_url`, `decision.model`) or boot env (`DECISION_TREE_INIT_BASE_URL`,
   `DECISION_TREE_INIT_MODEL`).
 - One `choice` question takes at most **255 options** (256 is HTTP 422), so a forest walk
-  names at most 254 nodes plus `__none__` (`FLAT_MAX_NODES`). The LLM has no such cap.
-- One question (its options plus the shared state) has to fit about **32K tokens**; past it
-  the answer is HTTP 400 `max_tokens_exceeded`. The engine keeps a menu under 80 KB (74 KB
-  of node labels, 6 KB of filed questions) and a ranking call under 24 KB.
-- One **request** has to fit about **64K tokens** across all its questions; big menus go in
-  separate requests (`REQUEST_MAX_BYTES`, 160 KB).
+  names at most 254 nodes plus `__none__` (`FLAT_MAX_NODES`).
+- One **request** has to fit **65,536 tokens** and **250,000 bytes** of text, conversation
+  included (`d1.3-ultra`; past either it is HTTP 422). Korean runs at about four bytes a token.
+  The engine keeps a menu under 80 KB (74 KB of node labels, 6 KB of filed questions), a filing
+  comparison under 100 KB, a ranking call under 24 KB, the menus of one request under 160 KB
+  (`REQUEST_MAX_BYTES`) and the conversation under 16 KB. Earlier models read about 32K tokens
+  a question.
 - A 4xx from the evaluator (400, 401, 402, 403, 404, 413, 422) is never retried, so size
   things before the call, not after. 408, 429, 5xx (502/503/504/529), a dropped connection
   and a reply cut off mid-body are tried again, three attempts in all: the wait is what
   `retry-after` asks for, else 250 ms doubling, never more than 5 s, with a quarter of it
   randomised so calls that failed together do not return together. A reply that arrives whole
   and does not read as a judgment is not tried again.
-- Score formula: `relevance * 0.7 + (directness / 2.0) * 0.3 + LEVEL_BONUS` (`0.10` when the
-  pool competes across nodes and the item sits on the landed node).
-- Thresholds calibrated on Liquid AI `d1.3-ultra` across `golden standard` (444 searches),
-  `golden sparse` (444 searches, 264 unanswerable), and `large full` (189 sampled searches on
-  the 1,902-node tree):
+- First-pass reading: `relevance * 0.7 + (directness / 2.0) * 0.3`, 0 to 1. The order of the
+  first pass adds `LEVEL_BONUS` (`0.10` when the pool competes across nodes and the item sits
+  on the landed node); no response shows it.
+- The second look's lines, on the 3,643 development searches: `ANSWER_LINE = 0.60` (0.60–0.62
+  is flat, a point worse at 0.54 or 0.66), `RETRY_LINE = 0.65` (0.64–0.68 is flat: 16 answers
+  brought back, none of them wrong; at 0.60 it is 19 and 3).
+- Its role lines are 0.80 and 0.55 on the reading of the one answer. Of the answers it calls
+  `recommended` 99.1% are right on the 1,902-node benchmark, 98.8% on the private tree, 100% golden
+  and 98.4%
+  `sparse`.
+- The first pass's own lines only decide when the second look did not come back. Calibrated on
+  `d1.3-ultra` across `golden standard` (444 searches), `golden sparse` (444 searches, 264
+  unanswerable), and `large full` (189 sampled searches on the 1,902-node tree):
   - `HOLD_BELOW = 0.80` — `standard` E2E 98.9% (ans 98.9%, unans 98.5%), `sparse` E2E 89.4%
     (ans 98.3%, unans 83.3%, vs 72.7% at 0.55), `large` E2E 94.2% (ans 94.6%, unans 90.9%,
     vs 77.3% at 0.55). Going to 0.82 drops `large` E2E to 92.6% (false abstain 4 → 7).
@@ -228,9 +312,10 @@ made a constant.
   - `ALTERNATIVE = 0.55` — peaks relevance precision on `large` (16.5%) and keeps 54.0% on
     `standard` while cutting `grade=0` noise by more than half vs 0.40.
 
-Result roles: `recommended` ≥ 0.85, `alternative` ≥ 0.55, else `reference`.
-A best item below 0.80 sets `abstained: true` (`HOLD_BELOW`), and every item is then a
-`reference`. `leaf_id: null` means outside the tree: the route refused and no item answers.
+Result roles: `recommended` (0.80 or more in the second look, or a clear win in the first pass),
+`alternative` (0.55 or more; the least an answer gets, the most an unread item gets), else
+`reference`. `abstained: true` makes every item a `reference`. `leaf_id: null` means outside the
+tree: the route refused and no item answers.
 
 ## Where code goes
 
@@ -240,10 +325,10 @@ draft with `DELETE /api/items/{id}`.
 
 | Change | File | Do not put it in |
 |---|---|---|
-| Descent, coarse map, LLM review, the search pool, ranking, abstain | `src/engine.rs` | HTTP handlers, UI |
+| Descent, coarse map, the search pool, ranking, the second and last look, abstain, the filing comparison | `src/engine.rs` | HTTP handlers, UI |
 | BM25 recall indexes over the taxonomy and the items | `src/recall.rs` | `src/decision.rs` (no network here) |
 | Search result cache | `src/cache.rs` | |
-| Decision model calls, optional LLM review | `src/decision.rs` | Anywhere else — this is the only network call |
+| Decision model calls, listing an LLM's models | `src/decision.rs` | Anywhere else — this is the only network call |
 | Routes, auth, OpenAPI serving | `src/http.rs` | `src/engine.rs` |
 | SQLite schema and queries | `src/store.rs` | |
 | Secret encryption, key hashing, sessions | `src/secret.rs` | |
@@ -260,13 +345,13 @@ Domain and product concepts belong in `data/seed.json` or bootstrap fixtures onl
 
 1. The evaluator receives the **full context** — current request, prior `context` turns,
    ancestor path, sibling descriptions, and the filed questions that share the request's
-   words. Never a bare sentence. The decision model and the LLM read the same text about every node.
+   words. Never a bare sentence. Past 16 KB the oldest turns go first.
 2. `start_node` is optional. `search` and `ingest` must work with it unset.
    `root` is optional too. Unset `root` is the whole forest. Set `root` scopes the
    same descent to that node's children. Settings and keys never take a `root`.
 3. `mode` is `search` or `ingest`. Do not add `classify`.
 4. `__none__` must be able to win wherever a walk may abstain (a forest or `root` walk): in
-   the menu, in each chunk of a split coarse map, and in an LLM review. It is always the
+   the menu, in each chunk of a split coarse map, and in a filing comparison. It is always the
    last option. On a search it wins the menu only with the majority; on an ingest whenever
    it is the pick.
 5. A recalled menu brings every node's ancestors along, so a walk can always stop at a
@@ -277,14 +362,17 @@ Domain and product concepts belong in `data/seed.json` or bootstrap fixtures onl
    This repository is public, so also keep out private hostnames, local paths, and anything that
    identifies a private deployment: in code, docs, commits, PRs, and `--note`.
 9. Keep the UI out of the core and the core out of the UI.
-10. `DecisionClient::script_choices` and `script_llm` exist for unit tests and the `eval` example's
-    mock router (a `~id` script entry picks `id` at 0.5 and `id@p` at `p`, to reach the paths
-    an unsure route takes; a script that picks `__none__` also scores every item low). They
-    are compiled into the binary but unreachable over HTTP. Keep them that way.
+10. `DecisionClient::script_choices` exists for unit tests and the `eval` example's mock router
+    (a `~id` script entry picks `id` at 0.5 and `id@p` at `p`, to reach the paths an unsure
+    route takes; a script that picks `__none__` also scores every item low; `question=value`
+    answers one question by name; `fail:question` and `hang:question` break the calls that ask
+    it). It is compiled into the binary but unreachable over HTTP. Keep it that way.
 11. Word overlap never decides. `src/recall.rs` proposes; a model disposes. A lexical match
     that skips the ranking, or a score adjusted by BM25, breaks this.
 12. A constant in `src/engine.rs` carries the measurement that chose it. Change the number
     and the comment together, from a run, or not at all.
+13. A look past the first result (`within`) may improve it or leave it, never lose it. A new one
+    needs a test with `fail:` and `hang:`.
 
 ## Auth
 
@@ -305,10 +393,9 @@ Domain and product concepts belong in `data/seed.json` or bootstrap fixtures onl
 
 The decision API key and the LLM token are different things, and both belong with models.
 The login password and integration API keys belong with the server. The decision API key is
-required. The LLM base URL, token, and model review unsure picks when all three are set, and
-they list models. If any of them is missing, or the call fails, the decision model's pick
-stands. Item ranking always posts to the configured System One endpoint (default: Liquid AI
-`https://api.liquid.ai/decisions/v1/systemone`, model `d1.3-ultra`).
+required: routing, ranking and filing all post to the configured System One endpoint (default:
+Liquid AI `https://api.liquid.ai/decisions/v1/systemone`, model `d1.3-ultra`). The LLM base URL,
+token, and model list models and do nothing else.
 
 ## Deployment safety
 
@@ -330,26 +417,30 @@ Verified against the current code. Do not assume the rest of this document hides
 
 | Severity | Issue |
 |---|---|
-| Medium | **A search can still answer with a related item when the knowledge base has no exact answer.** Even after raising `HOLD_BELOW` to `0.80` for `d1.3-ultra` (which lifts `sparse` unanswerable abstain from 72.7% to 83.3% and `large` from 77.3% to 90.9%), related look-alikes occasionally score above 0.80. Read `role`: only `recommended` (≥ 0.85) is an answer to send as it is. |
-| Medium | **The decision model scores an item higher when weaker look-alikes are ranked beside it**, and the pool now always has some. The golden `sparse` tree (one item a leaf, the answer often missing) still answers some unanswerable questions, so scores are not strictly absolute. |
-| Medium | On the 1,902-node benchmark (`eval/large`), remaining misses are mostly sideways between nodes whose scopes overlap; the pool recovers most answers (`d1.3-ultra` E2E 94.2% on sampled cases). The benchmark's labels are strict and its domains overlap by design, so part of the gap is label noise. |
-| Low | **Filed questions help a search and not an ingest**, so only a search sees them. An ingest still routes by description alone, and a tree whose descriptions do not say what its nodes hold files worse than it finds. An LLM review recovers most of it. |
+| Medium | **A search can still answer with a related item when the knowledge base has no exact answer.** On 914 questions about a private tree nobody had tuned on, the second look raised the unanswerable ones rightly held from 49% to 83%; one in six still came back answered. Read `role`: only `recommended` is an answer to send as it is. |
+| Medium | **The first pass scores an item higher when weaker look-alikes are ranked beside it**, and the pool always has some. It only picks the six the second look reads, unless one of them wins it clearly. |
+| Medium | On the 1,902-node benchmark (`eval/large`), remaining misses are mostly sideways between nodes whose scopes overlap. The benchmark's labels are strict and its domains overlap by design, so part of the gap is label noise. |
+| Medium | **A tidy small tree holds a little more than it should.** Golden went 98.7% → 97.4% on the development searches, 5 of the 8 misses held although the answer was there. |
+| Medium | A filing whose first pick is 0.7 or more is never compared, so what refuses a Q&A from outside the tree does not see it. Of 200 Q&As from a neighbouring subtree 23.5% are still filed (28.5% by the first choice alone). `FILE_REFUSE` at 0.15 would let in 17.5% and refuse announcements that belong. |
+| Medium | **Some requests are held although their answer is filed.** The second look asks whether an answer settles the request, and an answer that does so indirectly reads as one that does not. Asking whether something wrong one was told is true, starting from a wrong premise, asking yes or no, and asking what comes next are held 25–45% of the time (5–14% without the second look). Two ways to bring them back are in the table of what was not kept, and both let more through than they save. |
+| Low | Whether a request asks several things is a reading too. 3 of 254 that ask two fall under `SEVERAL_ASKED`, and a call that is not back when the first pass is counts as no. Of 83 on a private tree with both answers filed, 12 lead with `recommended` items that cover only one. |
+| Low | **Filed questions in the menu help a search and not an ingest**, so only a search sees them; an ingest compares what the likely nodes hold instead, once its first pick is doubtful. |
 | Low | The pool can bring in an item from a neighbouring domain that reads like the answer (a lost *personal* card for a lost *company* card). On tidy small trees that costs a few cases; on larger sets the pool wins by far more than it loses. |
-| Low | Thresholds (`HOLD_BELOW`, `RECOMMENDED`, `ALTERNATIVE`) are calibrated to `d1.3-ultra`. If you switch `decision.model` or upstream updates the model, re-run the evals and re-check the sweep table. |
+| Low | Every line and weight is calibrated to `d1.3-ultra`. If you switch `decision.model` or upstream updates the model, re-run the evals and re-check them. |
 | Low | The coarse map costs one more evaluator call for every request on a scope past 254 nodes, and a pick whose branch was cut repeats it inside that branch. Not measured beyond 1,902 nodes. |
-| Low | The LLM reviews a fraction of unsure requests (each a few thousand tokens and 1–3 seconds). On a search it changes little; turn it off for searches by leaving the LLM settings empty if tail latency matters more than ingest filing. |
+| Low | The numbers of `look_again` (800 items, 254, 508, 200 a list, 0.85, 0.02, 10) were measured as one set and not one by one. |
 | Low | The run log grows without bound (about 300 bytes a run) and holds request text. Rotate it; `DECISION_TREE_LOG_QUERIES=0` drops the text. |
 | Low | The search result cache (`src/cache.rs`, 1,024 results for 10 minutes) is per process. Several processes behind a balancer each keep their own. |
-| Low | Ranking loads every active row in the landed subtree (plus up to 64 rows from each of two runners-up and 20 word matches) and scores it in batches of up to 32 items / 24 KB, four at a time. A 2,201-item subtree is about a hundred calls. Fine at seed scale; not a plan for tens of thousands of rows under one node. |
+| Low | Ranking loads every active row in the landed subtree (plus up to 64 rows from each of four runners-up and 20 word matches) and scores it in batches of up to 32 items / 24 KB, four at a time. A 2,201-item subtree is about a hundred calls. Fine at seed scale; not a plan for tens of thousands of rows under one node. |
 | Low | A degraded evaluator call still makes up to three attempts (the first try and two retries) before the run deadline trips. |
-| Low | `context` (32 turns, no per-turn limit) is sent twice per call. A very long one can push a request past the evaluator's window and the run ends 502 with a "shorten the input" message. |
 | Low | Re-sending the question of a *published* row without `auto_publish` turns it back into a draft, so it leaves search until it is published again. The golden set counts this as `live_demoted` and expects it; a separate pending revision would need a schema change. |
 | Low | The login backoff is global, not per client: someone who keeps guessing can keep the door mostly shut. A session that already exists is unaffected. |
 
 ## Common mistakes
 
-1. Trusting `items[0]`. Read `role` and `abstained`. An item's `category_id` need not be
-   `leaf_id`: the pool reaches past the routed subtree.
+1. Answering from `items[0]` without reading `abstained` and its `role`, or sorting the items by
+   `score`: the order is the verdict. An item's `category_id` need not be `leaf_id`: the pool
+   reaches past the routed subtree.
 2. Reading `evaluator: "unconfigured"` as an upstream outage. It means no decision API key is saved,
    and `/api/run` will return 400 until one is.
 3. Treating `ingest` as a save. The default is a draft. Passing `item_id` files the row where

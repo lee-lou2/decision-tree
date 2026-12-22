@@ -50,8 +50,6 @@ pub struct PathPart {
 pub struct Candidate {
     pub id: Option<String>,
     pub name: String,
-    /// `None` for an LLM routing step, which lists the options it was shown
-    /// and does not score them.
     pub probability: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,13 +78,13 @@ pub struct FinalBeam {
 pub struct Trace {
     pub run_id: String,
     pub mode: String,
-    /// `flat` when the decision model picked the node, `llm` when the optional
-    /// model reviewed an unsure pick and chose. (`beam` before 0.10.)
+    /// `flat` when one choice over the menu picked the node, `file` when a
+    /// doubtful filing was settled by comparing what the likely nodes hold.
     #[serde(default = "default_router")]
     pub router: String,
     pub steps: Vec<TraceStep>,
     pub leaf_id: Option<String>,
-    /// The chosen probability of a decision-model pick; `None` when the LLM decided.
+    /// How likely the route found its pick; `None` when nothing was asked.
     pub score: Option<f64>,
     pub final_beams: Vec<FinalBeam>,
 }
@@ -244,18 +242,17 @@ pub struct AppSettings {
     /// Optional decision model id. Empty uses the default (`d1.3-ultra`).
     #[serde(default)]
     pub decision_model: String,
-    /// OpenAI-compatible base URL. With `llm_token` and `llm_model`, search and
-    /// ingest route through this model. Also used to list models.
+    /// OpenAI-compatible base URL, for listing models. Search and ingest call
+    /// no LLM: these four settings are kept, not used.
     #[serde(default)]
     pub llm_base_url: String,
     /// Bearer token for the LLM base URL.
     #[serde(default)]
     pub llm_token: String,
-    /// Model id on `llm_base_url`. Empty disables LLM routing.
+    /// Model id on `llm_base_url`.
     #[serde(default)]
     pub llm_model: String,
-    /// Thinking level sent as `reasoning_effort` with every LLM review call
-    /// (`low`, `high`, `max`, …). Empty means `low`.
+    /// Thinking level (`low`, `high`, `max`, …).
     #[serde(default)]
     pub llm_reasoning_effort: String,
 }

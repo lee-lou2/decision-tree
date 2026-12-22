@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "decision-tree API",
-    "version": "0.11.0",
+    "version": "0.12.0",
     "description": "Hierarchical knowledge service: model-driven tree descent over SQLite. Search and ingest are the same descent. A `root` path (`products`, `products/products_stock`) makes that node the virtual tree. Settings and keys stay project-wide. Human companion: docs/api.md. Browsable: GET /docs."
   },
   "servers": [
@@ -217,8 +217,7 @@
             "type": "string"
           },
           "probability": {
-            "type": ["number", "null"],
-            "description": "Null on an LLM route, which lists options and does not score them."
+            "type": ["number", "null"]
           }
         }
       },
@@ -289,7 +288,7 @@
           },
           "score": {
             "type": ["number", "null"],
-            "description": "The chosen probability on a flat choice. Null when the LLM reviewed the pick."
+            "description": "Same as trace.score."
           }
         }
       },
@@ -304,8 +303,8 @@
           },
           "router": {
             "type": "string",
-            "enum": ["flat", "llm"],
-            "description": "flat: the decision model picked the node with one choice over the walk's menu (every node in scope, or a coarse map plus BM25 recall when the scope is too big for one choice). llm: the optional model reviewed a decision-model pick below 0.8 and chose from the same menu."
+            "enum": ["flat", "file"],
+            "description": "flat: one choice over the walk's menu picked the node (every node in scope, or a coarse map plus BM25 recall when the scope is too big for one choice). file: a doubtful ingest was settled by comparing what the likely nodes hold."
           },
           "steps": {
             "type": "array",
@@ -321,7 +320,7 @@
           },
           "score": {
             "type": ["number", "null"],
-            "description": "Chosen probability on a flat choice. Null when the LLM reviewed the pick."
+            "description": "How likely the route found its pick. Null when nothing was asked."
           },
           "final_beams": {
             "type": "array",
@@ -341,10 +340,12 @@
             ]
           },
           "directness": {
-            "type": "number"
+            "type": "number",
+            "description": "First pass, 0 to 2: how directly it answers."
           },
           "relevance": {
-            "type": "number"
+            "type": "number",
+            "description": "First pass, 0 to 1: could this item be sent as a reply."
           },
           "role": {
             "type": "string",
@@ -352,10 +353,12 @@
               "recommended",
               "alternative",
               "reference"
-            ]
+            ],
+            "description": "recommended: send it as it is (the second look read it at 0.80 or more, or it won the first pass by a clear margin). alternative: useful, check before sending (0.55 or more; an answer is never less than this; an item the second look did not read, or an answer to only one of the things asked, is never more). reference: related, not an answer."
           },
           "score": {
-            "type": "number"
+            "type": "number",
+            "description": "0 to 1: how surely this item, sent as it is, answers the request. The second look's reading for the items it read, else the first pass's (relevance * 0.7 + directness / 2 * 0.3). Not the sort key: a lower item can carry a higher score."
           },
           "item": {
             "$ref": "#/components/schemas/Item"
@@ -367,20 +370,21 @@
         "properties": {
           "abstained": {
             "type": "boolean",
-            "description": "True when the best item scores below 0.80. Every item is then a reference: answer that you don't know; do not answer from the items."
+            "description": "True when no item answers. Every item is then a reference: answer that you don't know; do not answer from the items. A verdict of its own on the best item: no cut on score reproduces it."
           },
           "items": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/RankedItem"
-            }
+            },
+            "description": "In the order the server settled on. When abstained is false the first item is the answer (to a request that asks two things the first two answer one each); do not sort again."
           },
           "leaf_id": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Where the search landed. Null: outside the tree (or outside `root`) and no item answers. When the route refused but an item answers, this is that item's node while trace.leaf_id stays null."
+            "description": "Where the search landed: the route's node, or the node the answer is filed under when the route was unsure (below 0.8) or had refused. trace.leaf_id keeps the route's own pick. Null: outside the tree (or outside `root`) and no item answers."
           },
           "path": {
             "type": "array",
@@ -486,7 +490,8 @@
             "description": "Optional decision model id. Empty uses the default (`d1.3-ultra`)."
           },
           "llm_base_url": {
-            "type": "string"
+            "type": "string",
+            "description": "Saved, not used by search or ingest."
           },
           "llm_token_set": {
             "type": "boolean"
@@ -495,11 +500,12 @@
             "type": "string"
           },
           "llm_model": {
-            "type": "string"
+            "type": "string",
+            "description": "Saved, not used by search or ingest."
           },
           "llm_reasoning_effort": {
             "type": "string",
-            "description": "Thinking level sent with every LLM review (`low`, `high`, `max`, …). Empty means `low`."
+            "description": "Saved, not used by search or ingest."
           }
         }
       },
@@ -1149,7 +1155,7 @@
     "/api/run": {
       "post": {
         "summary": "Search or ingest (JSON)",
-        "description": "Text 1-8000 chars. A decision API key is required (400 invalid_request without one). search: read role, not position. ingest without auto_publish = draft (published_id null, kind qa). The decision model routes with one choice over every node in scope, or, when the scope is too big for one choice, over a coarse map of the tree plus BM25 recall. When llm_base_url, llm_token, and llm_model are all set, that model reviews a decision-model pick below 0.8 from the same menu; a missing setting or a failed call keeps the decision model's pick. Each node in the menu also shows the questions already filed under it that share the request's words. Ranking always uses the decision model, over every active item in the landed subtree, plus the two next-best nodes' items when the pick was below 0.9, plus the 20 items in scope that share the most words with the request. leaf_id is null only when the route refused and no item answers.",
+        "description": "Text 1-8000 chars. A decision API key is required (400 invalid_request without one). search: read abstained, then the first item and its role. ingest without auto_publish = draft (published_id null, kind qa). The decision model routes with one choice over every node in scope, or, when the scope is too big for one choice, over a coarse map of the tree plus BM25 recall. On a search each node in the menu also shows the questions already filed under it that share the request's words. The model then scores every active item in the landed subtree, plus the four next-best nodes' items when the pick was below 0.9, plus the 20 items in scope that share the most words with the request. Unless one item wins clearly, a second look reads the best six side by side and decides the order and whether to answer; a search about to hold checks whether two items answer a two-part request between them, and looks once more among the questions filed in scope. An ingest whose pick was below 0.7 compares the likely nodes by what they hold. A look that fails or runs out of time leaves the result before it. leaf_id is null only when the route refused and no item answers.",
         "responses": {
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -1223,7 +1229,7 @@
                   "context": {
                     "type": "array",
                     "maxItems": 32,
-                    "description": "Prior turns (strings or {role,text}); full conversation, not one sentence."
+                    "description": "Prior turns (strings or {role,text}); full conversation, not one sentence. The model reads the latest 16 KB."
                   },
                   "start_node": {
                     "type": [
@@ -1291,7 +1297,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "200": {
-            "description": "text/event-stream of descent_step(asking/answered), retrieval_completed, candidate_evaluated, descent_done, search_done, ingest_saved, ingest_draft, error",
+            "description": "text/event-stream of descent_step(asking/answered), retrieval_completed, candidate_evaluated, descent_done (where the run landed, once, the same leaf_id and path as the result), search_done, ingest_saved, ingest_draft, error",
             "content": {
               "text/event-stream": {
                 "schema": {
@@ -1342,7 +1348,7 @@
                   "context": {
                     "type": "array",
                     "maxItems": 32,
-                    "description": "Prior turns (strings or {role,text}); full conversation, not one sentence."
+                    "description": "Prior turns (strings or {role,text}); full conversation, not one sentence. The model reads the latest 16 KB."
                   },
                   "start_node": {
                     "type": [
@@ -1612,19 +1618,21 @@
                   },
                   "llm_base_url": {
                     "type": "string",
-                    "maxLength": 200
+                    "maxLength": 200,
+                    "description": "Saved, not used by search or ingest."
                   },
                   "llm_token": {
                     "type": "string"
                   },
                   "llm_model": {
                     "type": "string",
-                    "maxLength": 120
+                    "maxLength": 120,
+                    "description": "Saved, not used by search or ingest."
                   },
                   "llm_reasoning_effort": {
                     "type": "string",
                     "maxLength": 16,
-                    "description": "Level name made of letters, digits, `-` or `_` (for example `low`, `high`, `max`). `\"\"` returns to the default, `low`. The endpoint validates the value; one it rejects is dropped and the call retried without it."
+                    "description": "Letters, digits, `-` or `_`. Saved, not used by search or ingest."
                   },
                   "server_key": {
                     "type": "string"

@@ -19,7 +19,7 @@ The default bind is loopback — use `DECISION_TREE_BIND=0.0.0.0` only on purpos
 
 - Descent, stay, and ranking belong in `src/engine.rs`. Cover them with a test that
   drives `DecisionClient::script_choices`, not a live key.
-- The decision model and the optional LLM are called only from `src/decision.rs`. A run
+- The decision model is called only from `src/decision.rs`. A run
   without a decision API key returns 400. Do not add a lexical fallback for that case.
 - A route change must update `static/openapi.json` and `docs/api.md` in the same commit.
   A test compares the spec's path set with the router.

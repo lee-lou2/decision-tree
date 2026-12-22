@@ -24,6 +24,22 @@ struct Built {
 }
 
 impl Cache {
+    /// A separate cache that starts from this one's index under another key.
+    ///
+    /// For the eval runner only; the server never calls it. A filing case writes
+    /// to a database of its own, and a thousand of them start from the same
+    /// items: without this every case would build the same index again.
+    pub fn fork(&self, key: (u64, usize)) -> Cache {
+        let index = self
+            .0
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|built| built.index.clone()));
+        Cache(Arc::new(Mutex::new(
+            index.map(|index| Built { key, index }),
+        )))
+    }
+
     /// The cached index when `key` still matches, else a fresh one from `build`.
     pub fn get_or_build<E>(
         &self,

@@ -29,12 +29,11 @@ must be the working directory. The bundled seed is fictional: 604 categories, 1,
 max depth 10.
 
 A decision-model API key is required (default: Liquid AI `d1.3-ultra` at
-`https://api.liquid.ai/decisions`). The LLM reviewer is optional.
+`https://api.liquid.ai/decisions`). It does all of the work: no LLM is called.
 
 | Missing | Effect |
 |---|---|
 | Decision API key | Search and ingest return 400. `GET /api/health` → `evaluator` is `unconfigured` |
-| LLM base, token, or model | The decision model's pick always stands. A failed or slow LLM call does the same |
 | Login password | Open mode: every endpoint is reachable without a token |
 
 ## How it works
@@ -55,26 +54,32 @@ A decision-model API key is required (default: Liquid AI `d1.3-ultra` at
    the questions already filed there that share the request's words. A description says
    what a node is meant to hold; the questions show what it does hold. That one line of
    evidence moved the right-node rate on a 1,902-node tree from 70% to 85%.
-4. **The LLM fills the decision model's gaps instead of replacing it.** When an LLM base URL, token, and
-   model are all set, it reviews only the picks the decision model is unsure of (chosen probability below
-   0.8), reading the same menu the decision model chose from. Confident picks never wait for it.
-5. `search` ranks **a pool, not just a subtree**, with the decision model (Noul and Score), in batches of
-   up to 32 items and 24 KB, then keeps `limit`. The pool is every active item under the
-   selected node, the two next-best nodes' items when the route was unsure (below 0.9),
-   and the 20 items in scope that share the most words with the request, wherever they
-   are filed. An answer one branch over from where the route landed is still found.
-   `ingest` routes a new Q&A through the same descent and stores it as `qa`.
-6. A `trace` lists the steps: the coarse map (big trees), the choice with its candidates
-   and probabilities (`trace.score` is the chosen probability), and an `llm review` when
-   the pick was unsure. An LLM-reviewed route leaves `trace.score` null; it does not
-   write `1.0`.
+4. `search` ranks **a pool, not just a subtree**, with the decision model (Noul and Score), in batches of
+   up to 32 items and 24 KB. The pool is every active item under the selected node, the four
+   next-best nodes' items when the route was unsure (below 0.9), and the 20 items in scope
+   that share the most words with the request, wherever they are filed. An answer one branch
+   over from where the route landed is still found.
+5. **A second look settles the answer.** Unless one item wins clearly, the best six are read side
+   by side with their answers: which one answers best, and does any. Before it holds, a search
+   checks whether two items answer a two-part request between them, and looks once more straight
+   through the questions filed in scope. Then `limit` is applied.
+6. `ingest` routes a new Q&A through the same descent and stores it as `qa`. When the pick is
+   doubtful (below 0.7) **the likely nodes are compared by what they hold**: the items inside
+   tell twin nodes apart where their descriptions do not, and a Q&A that fits none is refused.
+7. A look that fails or runs out of time costs nothing that was already there: the result before
+   it stands.
+8. A `trace` lists the route's steps: the coarse map (big trees), the choice with its candidates
+   and probabilities (`trace.score` is the chosen probability), and the comparison of a
+   doubtful ingest.
 
-Read a search result by role, never by `items[0]`:
+Read `abstained`, then the first item and its role:
 
 | field | meaning |
 |---|---|
-| `items[].role` | `recommended` ≥ 0.85 · `alternative` ≥ 0.55 · else `reference` |
-| `abstained: true` | the best item scores below 0.80 — say "I don't know"; every item is a `reference` |
+| `abstained: true` | nothing here answers — say "I don't know"; every item is a `reference` |
+| `items[0]` | the answer when `abstained` is false (and `items[1]`, when the request asks two things and both are `recommended`). The order is the verdict: do not sort by `score` |
+| `items[].role` | `recommended`: send it as it is · `alternative`: useful, check first · `reference`: related |
+| `items[].score` | 0 to 1: how surely that item, sent as it is, answers |
 | `leaf_id: null` | outside the tree: the route refused and no item answers (`abstained` is true) |
 
 ## API in 30 seconds
@@ -112,7 +117,7 @@ live in SQLite and are changed through `PATCH /api/settings`.
 | `DECISION_TREE_SECRET_KEY_FILE` / `DECISION_TREE_SECRET_KEY` | — | Material for encrypting stored secrets; otherwise a `0600` sibling `.decision-tree.key` is created |
 | `DECISION_TREE_RUN_TIMEOUT_SECS` | `120` | Deadline for one search or ingest |
 | `DECISION_TREE_LOG_QUERIES` | on | `0` leaves the request text out of the per-run log line (see [`SECURITY.md`](SECURITY.md)) |
-| `DECISION_TREE_INIT_*` | — | One-way boot seed for `API_KEY` (fallback `LIQUID_API_KEY`), `BASE_URL`, `MODEL`, `LLM_BASE_URL`, `LLM_TOKEN`, `LLM_MODEL`, `LLM_REASONING_EFFORT`, `SERVER_KEY`. Fills **empty** DB slots only |
+| `DECISION_TREE_INIT_*` | — | One-way boot seed for `API_KEY` (fallback `LIQUID_API_KEY`), `BASE_URL`, `MODEL`, `LLM_BASE_URL`, `LLM_TOKEN`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (saved, not used by search or ingest), `SERVER_KEY`. Fills **empty** DB slots only |
 
 ## Deploying
 
@@ -138,7 +143,8 @@ startup guards.
 The UI and `/docs` make no external requests: no CDN, no web fonts, no analytics.
 CI does not call the live decision API. Scripted tests cover routing, descent, the option order sent to the
 evaluator, the ranking pool (subtree, runners-up, word matches), a refusal the items
-contradict, the missing-key error, and an LLM failure falling back to decision-model routing.
+contradict, the second and last look, the filing comparison, a failed or hanging look falling
+back to the result before it, request sizes, and the missing-key error.
 
 Known gaps are tracked in [`AGENTS.md`](AGENTS.md#known-gaps). Read them before trusting a result.
 
@@ -159,13 +165,20 @@ cargo run --release --example eval -- run --eval-dir eval/large --variant full \
     --router both --sample 1500 --seed final
 ```
 
-Measured with Liquid AI `d1.3-ultra` (calibrated thresholds `HOLD_BELOW=0.80`, `RECOMMENDED=0.85`, `ALTERNATIVE=0.55`):
+Measured with Liquid AI `d1.3-ultra` on questions no constant was tuned on, the same ones before
+and after. A model wrote them from the items and a second model judged the answers, so read them
+as a comparison and not as your accuracy:
 
-| dataset | E2E | answerable | unanswerable abstain | Hit@1 |
+| unseen questions | n | 0.11.0 | with its LLM review | now, no LLM |
 |---|---:|---:|---:|---:|
-| Golden `standard` (444 searches) | **98.9%** | 98.9% | 98.5% | 99.2% |
-| Golden `sparse` (444 searches, 264 unanswerable) | **89.4%** | 98.3% | 83.3% | 98.9% |
-| `eval/large` `full` (189 sampled searches) | **94.2%** | 94.6% | 90.9% | 96.4% |
+| 1,902-node benchmark | 1,142 | 92.3% | 93.3% | **95.4%** |
+| a private tree kept by hand (about 250 nodes) | 914 | 83.4% | 83.5% | **93.8%** |
+| … of those, the ones nothing filed answers | 216 | 49.1% | 48.6% | **83.3%** |
+| four small new trees | 619 | 91.9% | 92.1% | **95.5%** |
+| golden `standard` | 141 | 100% | 100% | 97.2% |
+| golden `sparse` (the answer often missing) | 141 | 93.6% | 93.6% | **95.7%** |
+| Q&As filed in the right node, private tree | 389 | 85.9% | 91.0% | **94.1%** |
+| Q&As filed in the right node, benchmark | 453 | 94.0% | 94.0% | **96.0%** |
 
 Things worth knowing before trusting a result:
 
@@ -176,10 +189,9 @@ Things worth knowing before trusting a result:
 - **Evidence beats a better guess.** Showing each node's filed questions moved the right-node
   rate at 1,902 nodes from 70% to 85% with no extra model call; and the answer is in the
   results 95% of the time once the items that share the request's words are ranked too.
-- **The LLM is worth most where a filing is at stake.** On a search it now changes little,
-  because the pool already reaches the answer when the route is one node off. On an ingest
-  the node is the result. It must see the whole menu: given only the top candidates it
-  repeats the decision model's mistakes.
+- **Telling look-alikes apart is its own question.** Scored one by one in a crowd, near-twins
+  come out nearly equal. Read side by side with their answers they do not, and whether to answer
+  at all is judged apart from which one is best.
 - **Compare runs of the same model and day.** Scores move when an upstream model release
   changes; compare builds with paired runs (`compare`).
 - **Read relative numbers on `eval/large`.** Its domains overlap by design and its labels are
