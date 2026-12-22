@@ -1,0 +1,57 @@
+{
+  "beam_width": "case/default",
+  "cases": 513,
+  "command": "run --router both --variant all --concurrency 10 --timeout 300 --settings-db demo.db --note re-run from DB-registered credentials; jev_llm=gpt-6-luna",
+  "concurrency": 10,
+  "dataset": {
+    "cases_hash": "11b27f3d7b79",
+    "kb_hash": "489e5fca3c7c",
+    "name": "kb",
+    "version": "1.0.0"
+  },
+  "filter": "",
+  "finished_at": "2026-09-24T03:33:45Z",
+  "git": {
+    "dirty": false,
+    "sha": "36656f0"
+  },
+  "limit": "case/default",
+  "mock": "off",
+  "models": {
+    "jev": {
+      "credentials": "db",
+      "jev_base_url": "https://api.typesafe.ai",
+      "jev_model": "jev-latest",
+      "llm_base_url": null,
+      "llm_model": null
+    },
+    "jev_llm": {
+      "credentials": "db",
+      "jev_base_url": "https://api.typesafe.ai",
+      "jev_model": "jev-latest",
+      "llm_base_url": "custom",
+      "llm_model": "gpt-6-luna"
+    }
+  },
+  "note": "re-run from DB-registered credentials; jev_llm=gpt-6-luna",
+  "repeat": 1,
+  "routers": [
+    "jev",
+    "jev_llm"
+  ],
+  "run_id": "20260924-020818-jev+jev_llm",
+  "split": "all",
+  "started_at": "2026-09-24T02:08:18Z",
+  "suites": [
+    "all"
+  ],
+  "timeout_secs": 300,
+  "variants": [
+    "deep",
+    "standard",
+    "shallow",
+    "flat",
+    "sparse"
+  ],
+  "verify_draft_search": false
+}

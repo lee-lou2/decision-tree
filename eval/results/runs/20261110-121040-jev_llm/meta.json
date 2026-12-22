@@ -1,0 +1,47 @@
+{
+  "run_id": "20261110-121040-jev_llm",
+  "started_at": "2026-11-10T12:10:40Z",
+  "git": {
+    "sha": "86af620",
+    "dirty": true
+  },
+  "dataset": {
+    "name": "kb",
+    "version": "1.0.0",
+    "kb_hash": "489e5fca3c7c",
+    "cases_hash": "b2a362fcd60d"
+  },
+  "routers": [
+    "jev_llm"
+  ],
+  "variants": [
+    "standard",
+    "deep"
+  ],
+  "suites": [
+    "all"
+  ],
+  "split": "all",
+  "filter": "",
+  "cases": 525,
+  "repeat": 1,
+  "concurrency": 6,
+  "timeout_secs": 120,
+  "beam_width": "case/default",
+  "limit": "case/default",
+  "mock": "off",
+  "verify_draft_search": false,
+  "models": {
+    "jev_llm": {
+      "jev_model": "jev-latest",
+      "jev_base_url": "https://api.typesafe.ai",
+      "llm_model": "muse-ember-1.0",
+      "llm_reasoning_effort": "low",
+      "llm_base_url": "custom",
+      "credentials": "db:<settings db: LLM muse-ember-1.0, low>"
+    }
+  },
+  "note": "0.11.0: Jev + muse-ember-1.0 (low) reviews picks below 0.8",
+  "command": "run --router jev_llm --variant standard,deep --settings-db <settings db: LLM muse-ember-1.0, low> --concurrency 6 --out eval/results/runs/20261110-golden-jev_llm --note 0.11.0: Jev + muse-ember-1.0 (low) reviews picks below 0.8",
+  "finished_at": "2026-11-10T12:13:15Z"
+}

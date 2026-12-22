@@ -1,0 +1,51 @@
+[package]
+name = "decision-tree"
+version = "0.11.0"
+edition = "2024"
+rust-version = "1.99"
+authors = ["lee-lou2 <lee@lou2.kr>"]
+description = "Hierarchical knowledge service: decision-model tree descent over SQLite"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/lee-lou2/decision-tree"
+
+[dependencies]
+axum = { version = "0.8", features = ["json", "http1", "tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+async-stream = "0.3"
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower-http = { version = "0.7", features = ["fs", "trace", "catch-panic"] }
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-graceful"] }
+tower-service = "0.3"
+thiserror = "2"
+regex = "1"
+sha2 = "0.11.0"
+base64 = "0.23.1"
+rand = "0.10.3"
+aes-gcm = "0.11.1"
+argon2 = { version = "0.6.0", features = ["password-hash"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+
+# Golden-set evaluation runner. Not part of the server binary; see eval/README.md.
+[[example]]
+name = "eval"
+path = "eval/runner/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

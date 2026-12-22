@@ -1,0 +1,20 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Local databases, backups and key files. Only the seed is shared.
+data/*
+!data/seed.json
+
+# Secrets — never commit. The server auto-creates the key file next to the DB.
+.env
+.decision-tree.key
+.decision-tree.salt
+**/.decision-tree.key
+**/.decision-tree.salt
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+*.swp

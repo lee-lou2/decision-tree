@@ -1,0 +1,1797 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "decision-tree API",
+    "version": "0.11.0",
+    "description": "Hierarchical knowledge service: model-driven tree descent over SQLite. Search and ingest are the same descent. A `root` path (`products`, `products/products_stock`) makes that node the virtual tree. Settings and keys stay project-wide. Human companion: docs/api.md. Browsable: GET /docs."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "this server"
+    },
+    {
+      "url": "http://127.0.0.1:8768",
+      "description": "local default"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "opaque session token"
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Missing, expired, or wrong credential (`unauthorized`). Open mode never returns it.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The credential is an API key, and this endpoint needs a login session (`forbidden`). Settings, key management, model probes and the seed reset are for the operator.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "Too many wrong passwords in a row (`rate_limited`). Wait `Retry-After` seconds; a blocked attempt is refused even with the right password.",
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds until the next login attempt is accepted.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Site": {
+        "type": "object",
+        "properties": {
+          "site_name": {
+            "type": "string"
+          },
+          "site_description": {
+            "type": "string"
+          },
+          "site_logo": {
+            "type": "string",
+            "description": "data URL or empty"
+          }
+        }
+      },
+      "SetupStatus": {
+        "type": "object",
+        "required": [
+          "has_server_key",
+          "decision_api_key_set",
+          "evaluator",
+          "site"
+        ],
+        "properties": {
+          "has_server_key": {
+            "type": "boolean"
+          },
+          "decision_api_key_set": {
+            "type": "boolean"
+          },
+          "evaluator": {
+            "type": "string",
+            "enum": [
+              "decision",
+              "unconfigured"
+            ]
+          },
+          "site": {
+            "$ref": "#/components/schemas/Site"
+          }
+        }
+      },
+      "Node": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "examples": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "parent_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "item_count": {
+            "type": "integer"
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            }
+          }
+        }
+      },
+      "Item": {
+        "type": "object",
+        "required": [
+          "id",
+          "category_id",
+          "question",
+          "answer"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "category_id": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "qa",
+              "article"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "archived"
+            ]
+          },
+          "version": {
+            "type": "integer"
+          }
+        }
+      },
+      "PathPart": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "probability": {
+            "type": ["number", "null"],
+            "description": "Null: the flat choice puts its probabilities on the step candidates and trace.score."
+          },
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      },
+      "Candidate": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "probability": {
+            "type": ["number", "null"],
+            "description": "Null on an LLM route, which lists options and does not score them."
+          }
+        }
+      },
+      "TraceStep": {
+        "type": "object",
+        "properties": {
+          "depth": {
+            "type": "integer"
+          },
+          "node_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathPart"
+            }
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Candidate"
+            }
+          },
+          "choice_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "choice_name": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "FinalBeam": {
+        "type": "object",
+        "properties": {
+          "alive": {
+            "type": "boolean"
+          },
+          "node_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathPart"
+            }
+          },
+          "score": {
+            "type": ["number", "null"],
+            "description": "The chosen probability on a flat choice. Null when the LLM reviewed the pick."
+          }
+        }
+      },
+      "Trace": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "router": {
+            "type": "string",
+            "enum": ["flat", "llm"],
+            "description": "flat: the decision model picked the node with one choice over the walk's menu (every node in scope, or a coarse map plus BM25 recall when the scope is too big for one choice). llm: the optional model reviewed a decision-model pick below 0.8 and chose from the same menu."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TraceStep"
+            }
+          },
+          "leaf_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "score": {
+            "type": ["number", "null"],
+            "description": "Chosen probability on a flat choice. Null when the LLM reviewed the pick."
+          },
+          "final_beams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FinalBeam"
+            }
+          }
+        }
+      },
+      "RankedItem": {
+        "type": "object",
+        "properties": {
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "directness": {
+            "type": "number"
+          },
+          "relevance": {
+            "type": "number"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "recommended",
+              "alternative",
+              "reference"
+            ]
+          },
+          "score": {
+            "type": "number"
+          },
+          "item": {
+            "$ref": "#/components/schemas/Item"
+          }
+        }
+      },
+      "SearchResult": {
+        "type": "object",
+        "properties": {
+          "abstained": {
+            "type": "boolean",
+            "description": "True when the best item scores below 0.80. Every item is then a reference: answer that you don't know; do not answer from the items."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RankedItem"
+            }
+          },
+          "leaf_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the search landed. Null: outside the tree (or outside `root`) and no item answers. When the route refused but an item answers, this is that item's node while trace.leaf_id stays null."
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathPart"
+            }
+          },
+          "query": {
+            "type": "string"
+          },
+          "trace": {
+            "$ref": "#/components/schemas/Trace"
+          }
+        }
+      },
+      "IngestResult": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "category_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathPart"
+            }
+          },
+          "duplicate_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "trace": {
+            "$ref": "#/components/schemas/Trace"
+          },
+          "item_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stored row, draft or published. Use it to publish or discard a draft."
+          },
+          "version": {
+            "type": "integer"
+          },
+          "published_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SettingsMasked": {
+        "type": "object",
+        "properties": {
+          "site_name": {
+            "type": "string"
+          },
+          "site_description": {
+            "type": "string"
+          },
+          "site_logo": {
+            "type": "string"
+          },
+          "has_server_key": {
+            "type": "boolean"
+          },
+          "decision_api_key_set": {
+            "type": "boolean"
+          },
+          "decision_api_key_hint": {
+            "type": "string"
+          },
+          "decision_base_url": {
+            "type": "string",
+            "description": "Optional System One base URL. Empty uses the default (`https://api.liquid.ai/decisions`)."
+          },
+          "decision_model": {
+            "type": "string",
+            "description": "Optional decision model id. Empty uses the default (`d1.3-ultra`)."
+          },
+          "llm_base_url": {
+            "type": "string"
+          },
+          "llm_token_set": {
+            "type": "boolean"
+          },
+          "llm_token_hint": {
+            "type": "string"
+          },
+          "llm_model": {
+            "type": "string"
+          },
+          "llm_reasoning_effort": {
+            "type": "string",
+            "description": "Thinking level sent with every LLM review (`low`, `high`, `max`, …). Empty means `low`."
+          }
+        }
+      },
+      "ModelInfo": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "release_date": {
+            "type": "string"
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "code",
+          "detail"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "invalid_request",
+              "unauthorized",
+              "not_found",
+              "conflict",
+              "upstream_error",
+              "timeout",
+              "cancelled",
+              "internal_error"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiKey": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/auth/login": {
+      "post": {
+        "summary": "Login",
+        "description": "Open mode (no login password) returns token + open_mode:true without checking.",
+        "responses": {
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "open_mode": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "server_key": {
+                    "type": "string",
+                    "description": "Login password. Required when a password exists. Open mode accepts {}."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "summary": "Logout",
+        "description": "Revokes the calling token.",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/health": {
+      "get": {
+        "summary": "Health + counts",
+        "description": "Open mode: no token. Key mode: Bearer required. Optional `root` scopes category/item counts to that subtree. Settings and keys stay project-wide.",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "categories": {
+                      "type": "integer"
+                    },
+                    "evaluator": {
+                      "type": "string",
+                      "enum": [
+                        "decision",
+                        "unconfigured"
+                      ]
+                    },
+                    "items": {
+                      "type": "integer"
+                    },
+                    "runtime": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "root",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Virtual-tree path. Counts only that subtree."
+          }
+        ]
+      }
+    },
+    "/api/items": {
+      "get": {
+        "summary": "List/search knowledge",
+        "description": "scope=exact (the category itself) or subtree (all descendants). status=active|draft|all. Optional `root` limits the listing to that subtree. A typo in scope/status -> 400. category_id outside the current root -> 400.",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Item"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "offset": {
+                      "type": "integer"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    },
+                    "scope": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "category_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "root",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Virtual-tree path. Without category_id, lists the subtree under that root."
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "exact",
+                "subtree"
+              ],
+              "default": "exact"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "draft",
+                "all"
+              ],
+              "default": "active"
+            }
+          }
+        ]
+      }
+    },
+    "/api/items/{id}": {
+      "delete": {
+        "summary": "Archive a knowledge item",
+        "description": "Discards a draft or retires a published answer. Archived rows leave search, listings, and upsert matching.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "archived": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/keys": {
+      "post": {
+        "summary": "Issue consumer API key (plaintext once)",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 60
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "key": {
+                      "type": "string"
+                    },
+                    "warning": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List consumer keys (masked)",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ApiKey"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/keys/{id}": {
+      "delete": {
+        "summary": "Revoke consumer key",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "revoked": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/llm/models": {
+      "post": {
+        "summary": "Probe LLM model list (no persistence)",
+        "description": "Uses explicit base_url/token, else saved llm.*. Does not fall back to the decision API key. OpenAI `data[].id` and System One `models[].name` are both accepted. Missing credentials -> 400. Wrong key -> 502 upstream_error. Empty list is empty.",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ModelInfo"
+                      }
+                    },
+                    "base_url": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "base_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "token": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/openapi.json": {
+      "get": {
+        "summary": "This document",
+        "description": "Serves static/openapi.json. No auth.",
+        "responses": {
+          "200": {
+            "description": "The OpenAPI document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/run": {
+      "post": {
+        "summary": "Search or ingest (JSON)",
+        "description": "Text 1-8000 chars. A decision API key is required (400 invalid_request without one). search: read role, not position. ingest without auto_publish = draft (published_id null, kind qa). The decision model routes with one choice over every node in scope, or, when the scope is too big for one choice, over a coarse map of the tree plus BM25 recall. When llm_base_url, llm_token, and llm_model are all set, that model reviews a decision-model pick below 0.8 from the same menu; a missing setting or a failed call keeps the decision model's pick. Each node in the menu also shows the questions already filed under it that share the request's words. Ranking always uses the decision model, over every active item in the landed subtree, plus the two next-best nodes' items when the pick was below 0.9, plus the 20 items in scope that share the most words with the request. leaf_id is null only when the route refused and no item answers.",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SearchResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/IngestResult"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "search",
+                      "ingest"
+                    ],
+                    "default": "search",
+                    "description": "search|ingest only. classify returns 400."
+                  },
+                  "query": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "question": {
+                    "type": "string"
+                  },
+                  "answer": {
+                    "type": "string"
+                  },
+                  "context": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "description": "Prior turns (strings or {role,text}); full conversation, not one sentence."
+                  },
+                  "start_node": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Force descent start. Omit when unsure. Must sit under `root` when both are set."
+                  },
+                  "root": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Slash-separated child keys that become the virtual tree, e.g. products or products/products_stock. Each segment is a direct child of the previous node (forest roots at the first step). Unknown path → 404. Settings and keys ignore this."
+                  },
+                  "beam_width": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "default": 3,
+                    "description": "Accepted and ignored: the level-by-level beam was removed in 0.10."
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "default": 8
+                  },
+                  "auto_publish": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "ingest: save immediately"
+                  },
+                  "item_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "With expected_version: optimistic-lock update"
+                  },
+                  "expected_version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/run/stream": {
+      "post": {
+        "summary": "Search or ingest (SSE)",
+        "description": "Same request as /api/run. Events as `data: {...}\\\\n\\\\n`. Terminal: search_done | ingest_saved | ingest_draft. Do not close before terminal.",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "200": {
+            "description": "text/event-stream of descent_step(asking/answered), retrieval_completed, candidate_evaluated, descent_done, search_done, ingest_saved, ingest_draft, error",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "search",
+                      "ingest"
+                    ],
+                    "default": "search",
+                    "description": "search|ingest only. classify returns 400."
+                  },
+                  "query": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "question": {
+                    "type": "string"
+                  },
+                  "answer": {
+                    "type": "string"
+                  },
+                  "context": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "description": "Prior turns (strings or {role,text}); full conversation, not one sentence."
+                  },
+                  "start_node": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Force descent start. Omit when unsure. Must sit under `root` when both are set."
+                  },
+                  "root": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Slash-separated child keys that become the virtual tree, e.g. products or products/products_stock. Each segment is a direct child of the previous node (forest roots at the first step). Unknown path → 404. Settings and keys ignore this."
+                  },
+                  "beam_width": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "default": 3,
+                    "description": "Accepted and ignored: the level-by-level beam was removed in 0.10."
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "default": 8
+                  },
+                  "auto_publish": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "ingest: save immediately"
+                  },
+                  "item_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "With expected_version: optimistic-lock update"
+                  },
+                  "expected_version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/seed": {
+      "post": {
+        "summary": "⚠️ Full reset",
+        "description": "DELETES everything then reseeds from file. Requires {\"confirm\":\"RESET\"}. Reloads the in-memory taxonomy without restart. Never call without explicit user order.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "confirm"
+                ],
+                "properties": {
+                  "confirm": {
+                    "type": "string",
+                    "enum": [
+                      "RESET"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "seeded": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/seed/stats": {
+      "get": {
+        "summary": "Seed info",
+        "description": "DB counts and taxonomy depth. Optional `root` scopes counts to that subtree. No seed-domain metadata.",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "nodes",
+                    "items",
+                    "max_depth",
+                    "runtime"
+                  ],
+                  "properties": {
+                    "nodes": {
+                      "type": "integer"
+                    },
+                    "items": {
+                      "type": "integer"
+                    },
+                    "max_depth": {
+                      "type": "integer"
+                    },
+                    "runtime": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "root",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Virtual-tree path. Counts only that subtree."
+          }
+        ]
+      }
+    },
+    "/api/settings": {
+      "get": {
+        "summary": "Masked settings",
+        "description": "Secrets come back as ****1234 hints only, never plaintext.",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsMasked"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "patch": {
+        "summary": "Patch settings (all optional)",
+        "description": "Empty string clears a secret or resets an optional override; site_logo:null clears the logo. Decision model changes hot-swap the evaluator without restart. server_key:\"\" turns login off (open mode).",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "evaluator": {
+                      "type": "string"
+                    },
+                    "settings": {
+                      "$ref": "#/components/schemas/SettingsMasked"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "site_name": {
+                    "type": "string",
+                    "maxLength": 60
+                  },
+                  "site_description": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "site_logo": {
+                    "type": "string"
+                  },
+                  "decision_api_key": {
+                    "type": "string"
+                  },
+                  "decision_base_url": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Optional System One base URL. Empty resets to the default (`https://api.liquid.ai/decisions`)."
+                  },
+                  "decision_model": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Optional decision model id. Empty resets to the default (`d1.3-ultra`)."
+                  },
+                  "llm_base_url": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "llm_token": {
+                    "type": "string"
+                  },
+                  "llm_model": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "llm_reasoning_effort": {
+                    "type": "string",
+                    "maxLength": 16,
+                    "description": "Level name made of letters, digits, `-` or `_` (for example `low`, `high`, `max`). `\"\"` returns to the default, `low`. The endpoint validates the value; one it rejects is dropped and the call retried without it."
+                  },
+                  "server_key": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/setup/server-key": {
+      "post": {
+        "summary": "One-time login password issue",
+        "description": "Fails with 400 once a password exists. Omit body or server_key to auto-generate dtree_sk_…. Custom passwords need 6+ characters.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "server_key": {
+                      "type": "string"
+                    },
+                    "token": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "server_key": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/setup/status": {
+      "get": {
+        "summary": "First branch point",
+        "description": "No auth. Start every integration here.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupStatus"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/site": {
+      "get": {
+        "summary": "Public branding",
+        "description": "No auth. Login screen and header use this.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Site"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tree": {
+      "get": {
+        "summary": "Taxonomy tree",
+        "description": "Nested nodes with item_count. Optional `root` returns that node's children as the forest, plus `root` and `path`. Unknown path → 404. Settings and keys stay project-wide.",
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "tree": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Node"
+                      }
+                    },
+                    "root": {
+                      "description": "The virtual-root node, or null at the forest.",
+                      "nullable": true,
+                      "$ref": "#/components/schemas/Node"
+                    },
+                    "path": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Node"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "root",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Slash-separated child keys. Unknown path → 404."
+          }
+        ]
+      }
+    }
+  }
+}
