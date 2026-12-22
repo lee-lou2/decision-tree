@@ -337,7 +337,7 @@ pub fn render(meta: &Value, cells: &[CellSummary]) -> String {
             if !cell.sweep.is_empty() {
                 let _ = writeln!(
                     out,
-                    "**보류 임계값 스윕** (top 점수 < t 이면 보류한다고 가정. 현재 엔진은 0.80)\n\n| t | E2E | 답변 커버리지 | 답변 정밀도 | 오답변율 |\n|---:|---:|---:|---:|---:|"
+                    "**보류 임계값 스윕** (top 점수 < t 이면 보류한다고 가정. 엔진의 보류는 점수가 아닌 별도 판정이라 참고용)\n\n| t | E2E | 답변 커버리지 | 답변 정밀도 | 오답변율 |\n|---:|---:|---:|---:|---:|"
                 );
                 for row in &cell.sweep {
                     let _ = writeln!(
