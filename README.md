@@ -117,7 +117,7 @@ live in SQLite and are changed through `PATCH /api/settings`.
 | `DECISION_TREE_SECRET_KEY_FILE` / `DECISION_TREE_SECRET_KEY` | — | Material for encrypting stored secrets; otherwise a `0600` sibling `.decision-tree.key` is created |
 | `DECISION_TREE_RUN_TIMEOUT_SECS` | `120` | Deadline for one search or ingest |
 | `DECISION_TREE_LOG_QUERIES` | on | `0` leaves the request text out of the per-run log line (see [`SECURITY.md`](SECURITY.md)) |
-| `DECISION_TREE_INIT_*` | — | One-way boot seed for `API_KEY` (fallback `LIQUID_API_KEY`), `BASE_URL`, `MODEL`, `LLM_BASE_URL`, `LLM_TOKEN`, `LLM_MODEL`, `LLM_REASONING_EFFORT` (saved, not used by search or ingest), `SERVER_KEY`. Fills **empty** DB slots only |
+| `DECISION_TREE_INIT_*` | — | One-way boot seed for `API_KEY` (fallback `LIQUID_API_KEY`), `BASE_URL`, `MODEL`, `SERVER_KEY`. Fills **empty** DB slots only |
 
 ## Deploying
 
@@ -160,9 +160,9 @@ started, nothing written to the working tree's database.
 
 ```bash
 cargo run --release --example eval -- validate --strict        # dataset check, no key needed
-cargo run --release --example eval -- run --router both --variant all
+cargo run --release --example eval -- run --variant all
 cargo run --release --example eval -- run --eval-dir eval/large --variant full \
-    --router both --sample 1500 --seed final
+    --sample 1500 --seed final
 ```
 
 Measured with Liquid AI `d1.3-ultra` on questions no constant was tuned on, the same ones before

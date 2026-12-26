@@ -27,7 +27,7 @@
 
 ```bash
 cargo run --release --example eval -- validate --eval-dir eval/large
-cargo run --release --example eval -- run --eval-dir eval/large --variant full --router both \
+cargo run --release --example eval -- run --eval-dir eval/large --variant full \
     --sample 1500 --seed final --concurrency 6
 ```
 

@@ -2,7 +2,7 @@ use crate::models::{Answer, Judgment, Question};
 use reqwest::{Client, header};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -72,11 +72,6 @@ pub struct DecisionConfig {
     pub key: Option<String>,
     pub base_url: String,
     pub model: String,
-    /// The saved LLM settings, carried and not used: no call goes to an LLM.
-    pub llm_base_url: String,
-    pub llm_token: Option<String>,
-    pub llm_model: String,
-    pub llm_reasoning_effort: String,
 }
 
 impl DecisionConfig {
@@ -96,14 +91,6 @@ impl DecisionConfig {
         if !settings.decision_model.trim().is_empty() {
             self.model = settings.decision_model.trim().to_string();
         }
-        self.llm_base_url = settings
-            .llm_base_url
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        self.llm_token = Some(settings.llm_token.clone()).filter(|token| !token.trim().is_empty());
-        self.llm_model = settings.llm_model.trim().to_string();
-        self.llm_reasoning_effort = settings.llm_reasoning_effort.trim().to_ascii_lowercase();
     }
 
     pub fn normalized(&self) -> (Option<String>, String, String) {
@@ -197,42 +184,6 @@ impl DecisionClient {
         } else {
             "unconfigured"
         }
-    }
-
-    /// Probe `{base}/v1/models` then `{base}/models`, unless `base` already ends
-    /// in `/v1` (then `{base}/models` only). Does not fall back to the decision key.
-    /// Returns `(models, used_base)` on success.
-    pub async fn list_models(
-        &self,
-        base_url: Option<&str>,
-        token: Option<&str>,
-    ) -> Result<(Vec<crate::models::ModelInfo>, String), DecisionError> {
-        let base = base_url
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .ok_or_else(|| DecisionError::Invalid("LLM base URL is required".into()))?;
-        let token = token
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| DecisionError::Invalid("LLM token is required".into()))?;
-        let mut last_status = None;
-        let mut body: Option<Value> = None;
-        for url in model_list_urls(&base) {
-            let response = self.client.get(&url).bearer_auth(&token).send().await?;
-            let status = response.status();
-            if status.is_success() {
-                body = Some(response.json().await.map_err(|e| {
-                    DecisionError::Invalid(format!("model list parse failed: {e}"))
-                })?);
-                break;
-            }
-            last_status = Some(status.as_u16());
-            if status.as_u16() != 404 && status.as_u16() != 405 {
-                return Err(DecisionError::Status(status.as_u16()));
-            }
-        }
-        let body = body.ok_or(DecisionError::Status(last_status.unwrap_or(404)))?;
-        Ok((parse_model_list(&body), base))
     }
 
     pub async fn evaluate(
@@ -453,68 +404,6 @@ fn scripted(questions: &BTreeMap<String, Question>, preferred: &[String]) -> Jud
     }
 }
 
-/// Candidate model-list URLs. A base that already ends with `/v1` is used as-is;
-/// otherwise we try `{base}/v1/models` then `{base}/models` (OpenAI-compatible).
-fn model_list_urls(base: &str) -> Vec<String> {
-    let base = base.trim_end_matches('/');
-    if base.ends_with("/v1") {
-        vec![format!("{base}/models")]
-    } else {
-        vec![format!("{base}/v1/models"), format!("{base}/models")]
-    }
-}
-
-fn model_name(entry: &Value) -> Option<String> {
-    entry
-        .get("id")
-        .or_else(|| entry.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn parse_model_list(body: &Value) -> Vec<crate::models::ModelInfo> {
-    let rows = body
-        .get("data")
-        .or_else(|| body.get("models"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut seen = BTreeSet::new();
-    let mut models = Vec::new();
-    for entry in rows {
-        let Some(name) = model_name(&entry) else {
-            continue;
-        };
-        if !seen.insert(name.clone()) {
-            continue;
-        }
-        models.push(crate::models::ModelInfo {
-            name,
-            description: entry
-                .get("description")
-                .or_else(|| entry.get("owned_by"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            release_date: entry
-                .get("release_date")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| {
-                    entry.get("created").and_then(|v| match v {
-                        Value::Number(n) => Some(n.to_string()),
-                        Value::String(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                })
-                .unwrap_or_default(),
-        });
-    }
-    models
-}
-
 /// Characters of a node's description a menu shows.
 pub const MENU_DESCRIPTION_CHARS: usize = 240;
 
@@ -566,7 +455,6 @@ fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// DB settings are the source of truth; a config built from env is overwritten by them.
     #[test]
@@ -575,23 +463,17 @@ mod tests {
             key: Some("env-key".into()),
             base_url: DEFAULT_BASE_URL.into(),
             model: DEFAULT_MODEL.into(),
-            ..DecisionConfig::default()
         };
         config.with_db(&crate::models::AppSettings {
             decision_api_key: "db-key".into(),
             decision_base_url: "https://decisions.example/custom/".into(),
             decision_model: "d1.2-ultra".into(),
-            llm_base_url: "https://api.openai.com/v1".into(),
-            llm_model: "gpt-4o-mini".into(),
             ..Default::default()
         });
         let (key, base, model) = config.normalized();
         assert_eq!(key.as_deref(), Some("db-key"));
         assert_eq!(base, "https://decisions.example/custom");
         assert_eq!(model, "d1.2-ultra");
-        assert_eq!(config.llm_model, "gpt-4o-mini");
-        assert_eq!(config.llm_base_url, "https://api.openai.com/v1");
-        assert_eq!(config.llm_reasoning_effort, "");
     }
 
     #[test]
@@ -643,57 +525,5 @@ mod tests {
         for status in [400, 401, 402, 403, 404, 413, 422] {
             assert!(!retryable(status), "{status}");
         }
-    }
-
-    #[test]
-    fn urls_for_openai_style_v1_base() {
-        assert_eq!(
-            model_list_urls("https://api.openai.com/v1"),
-            vec!["https://api.openai.com/v1/models".to_string()]
-        );
-    }
-
-    #[test]
-    fn urls_for_bare_host_try_v1_then_root() {
-        assert_eq!(
-            model_list_urls("https://proxy.example"),
-            vec![
-                "https://proxy.example/v1/models".to_string(),
-                "https://proxy.example/models".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_openai_data_id() {
-        let models = parse_model_list(&json!({
-            "object": "list",
-            "data": [
-                {"id": "gpt-4o-mini", "owned_by": "openai"},
-                {"id": "gpt-4o", "owned_by": "openai"},
-                {"id": "gpt-4o"}
-            ]
-        }));
-        assert_eq!(
-            models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
-            vec!["gpt-4o-mini", "gpt-4o"]
-        );
-        assert_eq!(models[0].description, "openai");
-    }
-
-    #[test]
-    fn parse_systemone_models_name() {
-        let models = parse_model_list(&json!({
-            "models": [{"name": "d1.3-ultra", "description": "decision", "release_date": "2026-01-01"}]
-        }));
-        assert_eq!(models[0].name, "d1.3-ultra");
-        assert_eq!(models[0].description, "decision");
-        assert_eq!(models[0].release_date, "2026-01-01");
-    }
-
-    #[test]
-    fn parse_empty_or_unknown_shape_is_empty() {
-        assert!(parse_model_list(&json!({"object": "list"})).is_empty());
-        assert!(parse_model_list(&json!([])).is_empty());
     }
 }

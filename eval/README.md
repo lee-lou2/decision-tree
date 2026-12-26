@@ -15,7 +15,7 @@
 | **지식베이스** | 범용 8개 영역, 카테고리 219개(리프 147), 아이템 669개 |
 | **트리 변형 5종** | `deep`(7단) · `standard`(4) · `shallow`(2) · `flat`(1) · `sparse`(리프당 1개) |
 | **케이스 525건** | 검색 445 · 저장 68 · API 계약 12. 여러 턴 문맥 9종, 루트/시작 노드 진입, 막연한·답 없는 질문, 범위 밖, 프롬프트 주입, 영역 경계 혼동 |
-| **라우터 2종** | `decision`(판단 모델 한 번 선택, 노드마다 이미 있는 질문 표시, 큰 트리는 거친 지도 + BM25) · `decision_llm`(LLM 설정을 저장한 같은 서버. 서버가 LLM 을 부르지 않으므로 결과가 `decision` 과 같아야 한다) |
+| **라우터** | `decision`(판단 모델 한 번 선택, 노드마다 이미 있는 질문 표시, 큰 트리는 거친 지도 + BM25) |
 | **split** | 약 30%가 `test`(id 해시) |
 | **최신 기준선** | 0.12의 전후 비교는 [최상위 README](../README.md#evaluation)의 표에 있다. 이 러너의 전체 표본으로는 아직 0.11 값뿐이다: Liquid AI `d1.3-ultra` `standard` **E2E 98.9% · Hit@1 99.2%**, `sparse` **E2E 89.4% (미답 보류 83.3%)**, `large` **E2E 94.2% (미답 보류 90.9%)** |
 
@@ -41,14 +41,14 @@ tools/         secret-scan.sh — 민감 정보 검사
 cargo run --release --example eval -- validate --strict
 
 # 2) 하네스 점검 (키 불필요) — 스크립트 평가기, 라우팅·저장 100%가 정상
-cargo run --release --example eval -- run --mock oracle --router both --variant all
+cargo run --release --example eval -- run --mock oracle --variant all
 
 # 3) 실제 평가
-cargo run --release --example eval -- run --router both --variant all --note "baseline"
+cargo run --release --example eval -- run --variant all --note "baseline"
 
-# 4) 두 설정 비교 (짝지어 McNemar 검정, MRR 부트스트랩)
+# 4) 두 실행 비교 (짝지어 McNemar 검정, MRR 부트스트랩)
 cargo run --release --example eval -- compare eval/results/runs/<A> eval/results/runs/<B> \
-                                            --a decision/standard --b decision_llm/standard
+                                            --a decision/standard --b decision/standard
 ```
 
 `run --dry-run`은 셀별 케이스 수만 보여 줍니다. 전체 옵션은 `… -- help`.
@@ -67,7 +67,6 @@ DB에 값이 있으면 그 값을 쓰고, 없을 때만 환경 변수를 씁니�
 |---|---|
 | 판단 모델 키 (필수) | `DECISION_EVAL_API_KEY` → `DECISION_TREE_INIT_API_KEY` → `LIQUID_API_KEY` |
 | 판단 모델·주소 | `DECISION_EVAL_MODEL` (기본 `d1.3-ultra`), `DECISION_EVAL_BASE_URL` (기본 `https://api.liquid.ai/decisions`) |
-| LLM (`decision_llm`) | `DECISION_EVAL_LLM_BASE_URL`, `DECISION_EVAL_LLM_TOKEN`, `DECISION_EVAL_LLM_MODEL` |
 
 키와 토큰은 어떤 결과 파일에도 남지 않습니다. `eval/tools/secret-scan.sh`로 검사합니다.
 

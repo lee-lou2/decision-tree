@@ -78,7 +78,7 @@ fn require_session(session: &Session, needs_auth: bool) -> Result<(), Error> {
     Ok(())
 }
 
-/// Settings, key management, model probes and the destructive seed reset belong
+/// Settings, key management and the destructive seed reset belong
 /// to the operator, so they need a login session. An integration's API key is for
 /// the data endpoints: one that could mint keys or rotate the password would
 /// outlive its own revocation.
@@ -168,7 +168,6 @@ pub fn router(state: AppState, static_dir: String) -> Router {
         .route("/items/{id}", axum::routing::delete(archive_item))
         .route("/settings", get(get_settings))
         .route("/settings", axum::routing::patch(patch_settings))
-        .route("/llm/models", post(llm_models))
         .route("/keys", post(issue_key))
         .route("/keys", get(list_keys))
         .route("/keys/{id}", axum::routing::delete(revoke_key))
@@ -557,44 +556,6 @@ async fn patch_settings(
         state.store.setting_set("decision.model", &model)?;
         changed.push("decision_model");
     }
-    if let Some(base_url) = patch.llm_base_url {
-        let base_url = normalize_base_url(&base_url)?;
-        state.store.setting_set("llm.base_url", &base_url)?;
-        changed.push("llm_base_url");
-    }
-    if let Some(token) = patch.llm_token {
-        let token = token.trim().to_string();
-        if token.is_empty() {
-            state.store.setting_set("llm.token", "")?;
-        } else {
-            state
-                .store
-                .setting_set("llm.token", &crate::secret::encrypt(&token))?;
-        }
-        changed.push("llm_token");
-    }
-    if let Some(model) = patch.llm_model {
-        let model = model.trim().to_string();
-        if model.chars().count() > 120 {
-            return Err(Error::BadRequest("model name is too long".into()));
-        }
-        state.store.setting_set("llm.model", &model)?;
-        changed.push("llm_model");
-    }
-    if let Some(effort) = patch.llm_reasoning_effort {
-        let effort = effort.trim().to_ascii_lowercase();
-        if effort.chars().count() > 16
-            || !effort
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(Error::BadRequest(
-                "reasoning effort must be a short level name such as low, high or max".into(),
-            ));
-        }
-        state.store.setting_set("llm.reasoning_effort", &effort)?;
-        changed.push("llm_reasoning_effort");
-    }
     if let Some(server_key) = patch.server_key {
         if server_key.trim().is_empty() {
             state.store.setting_set("auth.server_key_hash", "")?;
@@ -626,51 +587,6 @@ async fn patch_settings(
         "ok": true,
         "evaluator": state.decision.label(),
         "settings": settings.masked(state.store.has_server_key()?),})))
-}
-
-/// Probe `{base}/v1/models` with explicit or saved credentials (no persistence).
-async fn llm_models(
-    State(state): State<AppState>,
-    session: axum::Extension<Session>,
-    Json(probe): Json<ModelsProbe>,
-) -> Result<Json<Value>, Error> {
-    require_admin(&state, &session)?;
-    let settings = state.store.load_settings()?;
-    let base = probe
-        .base_url
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .or_else(|| {
-            if settings.llm_base_url.trim().is_empty() {
-                None
-            } else {
-                Some(settings.llm_base_url.clone())
-            }
-        });
-    let token = probe.token.filter(|s| !s.trim().is_empty()).or_else(|| {
-        if settings.llm_token.is_empty() {
-            None
-        } else {
-            Some(settings.llm_token.clone())
-        }
-    });
-    if base.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true) {
-        return Err(Error::BadRequest("LLM base URL is required".into()));
-    }
-    if token.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true) {
-        return Err(Error::BadRequest("LLM token is required".into()));
-    }
-    match state
-        .decision
-        .list_models(base.as_deref(), token.as_deref())
-        .await
-    {
-        Ok((models, used_base)) => Ok(Json(json!({
-            "models": models,
-            "base_url": used_base,
-        }))),
-        Err(e) => Err(Error::Upstream(e)),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1347,7 +1263,6 @@ mod tests {
             "/api/items/{id}",
             "/api/keys",
             "/api/keys/{id}",
-            "/api/llm/models",
             "/api/openapi.json",
             "/api/run",
             "/api/run/stream",
@@ -1540,59 +1455,60 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn the_review_thinking_level_is_saved_validated_and_hot_swapped() {
+    async fn legacy_llm_settings_rows_are_ignored_by_settings_endpoints() {
         use axum::http::StatusCode;
         let (_guard, _dir, db, static_dir) = test_paths();
         let (app, state) = test_router(&db, &static_dir);
 
-        let (status, saved) = send(
-            &app,
-            json_req(
-                "PATCH",
-                "/api/settings",
-                json!({"llm_reasoning_effort": " MAX "}),
-                None,
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{saved}");
-        assert_eq!(saved["settings"]["llm_reasoning_effort"], "max");
-        assert_eq!(
-            state.store.load_settings().unwrap().llm_reasoning_effort,
-            "max"
-        );
+        // Existing databases from <= 0.12.0 may still carry llm.* rows in app_settings.
+        state
+            .store
+            .setting_set("llm.base_url", "https://api.openai.com/v1")
+            .unwrap();
+        state
+            .store
+            .setting_set("llm.token", "v2:corrupt-or-stale-ciphertext")
+            .unwrap();
+        state.store.setting_set("llm.model", "gpt-4o-mini").unwrap();
+        state
+            .store
+            .setting_set("llm.reasoning_effort", "high")
+            .unwrap();
 
-        for junk in ["ma x", "max!", "a-level-name-that-is-too-long", "한글"] {
-            let (status, error) = send(
-                &app,
-                json_req(
-                    "PATCH",
-                    "/api/settings",
-                    json!({ "llm_reasoning_effort": junk }),
-                    None,
-                ),
-            )
-            .await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{junk}: {error}");
-            assert_eq!(error["code"], "invalid_request", "{junk}");
+        let (status, settings) = send(&app, bare_req("GET", "/api/settings", None)).await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        for removed in [
+            "llm_base_url",
+            "llm_token_set",
+            "llm_token_hint",
+            "llm_model",
+            "llm_reasoning_effort",
+        ] {
+            assert!(
+                settings.get(removed).is_none(),
+                "{removed} should not be exposed: {settings}"
+            );
         }
-        // A rejected patch leaves the saved level alone; an empty one returns to the default.
-        assert_eq!(
-            state.store.load_settings().unwrap().llm_reasoning_effort,
-            "max"
-        );
-        let (status, cleared) = send(
+
+        // PATCH /api/settings ignores unknown legacy fields and saves active settings cleanly.
+        let (status, patched) = send(
             &app,
             json_req(
                 "PATCH",
                 "/api/settings",
-                json!({"llm_reasoning_effort": ""}),
+                json!({
+                    "site_name": "ops",
+                    "llm_base_url": "https://ignored.example/v1",
+                    "llm_reasoning_effort": "max"
+                }),
                 None,
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{cleared}");
-        assert_eq!(cleared["settings"]["llm_reasoning_effort"], "");
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["settings"]["site_name"], "ops");
+        assert!(patched["settings"].get("llm_base_url").is_none());
+        assert!(patched["settings"].get("llm_reasoning_effort").is_none());
     }
 
     #[tokio::test]
@@ -1683,12 +1599,7 @@ mod tests {
             (
                 "PATCH",
                 "/api/settings",
-                json!({"llm_base_url": "http://127.0.0.1:9"}),
-            ),
-            (
-                "POST",
-                "/api/llm/models",
-                json!({"base_url": "http://127.0.0.1:9", "token": "x"}),
+                json!({"decision_base_url": "http://127.0.0.1:9"}),
             ),
             ("POST", "/api/keys", json!({"name": "second"})),
             ("POST", "/api/seed", json!({"confirm": "RESET"})),
@@ -1996,7 +1907,6 @@ mod tests {
         ];
         let operator = [
             ("/api/settings", "patch"),
-            ("/api/llm/models", "post"),
             ("/api/keys", "post"),
             ("/api/keys", "get"),
             ("/api/keys/{id}", "delete"),
@@ -2031,7 +1941,7 @@ mod tests {
                 }
             }
         }
-        assert!(guarded >= 15, "{guarded} guarded operations");
+        assert!(guarded >= 14, "{guarded} guarded operations");
         for status in ["401", "429"] {
             assert!(
                 spec["paths"]["/api/auth/login"]["post"]["responses"]

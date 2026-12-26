@@ -134,12 +134,8 @@ pub fn render(meta: &Value, cells: &[CellSummary]) -> String {
         for (router, info) in models {
             let _ = writeln!(
                 out,
-                "- 모델({router}): decision `{}`{}",
+                "- 모델({router}): decision `{}`",
                 info["decision_model"].as_str().unwrap_or("-"),
-                info["llm_model"]
-                    .as_str()
-                    .map(|m| format!(" · LLM `{m}`"))
-                    .unwrap_or_default()
             );
         }
     }
@@ -261,26 +257,10 @@ pub fn render(meta: &Value, cells: &[CellSummary]) -> String {
                         .unwrap_or_else(|| "-".into()),
                 ),
                 (
-                    "LLM 토큰 평균 (입력+출력)",
-                    s.mean_llm_tokens
-                        .map(|v| format!("{v:.0}"))
-                        .unwrap_or_else(|| "-".into()),
-                ),
-                (
                     "판단 모델 호출 수 평균 (실측, 없으면 라운드 + 32개 배치 추정)",
                     s.mean_decision_calls
                         .map(|v| format!("{v:.2}"))
                         .unwrap_or_else(|| "-".into()),
-                ),
-                (
-                    "LLM 라우팅 호출 수 평균",
-                    s.mean_llm_calls
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "-".into()),
-                ),
-                (
-                    "LLM이 경로를 정한 비율 (판단 모델이 불확실해 리뷰)",
-                    rate(&s.llm_decided),
                 ),
             ];
             for (name, value) in lines {
@@ -385,10 +365,6 @@ pub fn render(meta: &Value, cells: &[CellSummary]) -> String {
                 ("게시 후 probe 검색 top-k 포함", rate(&g.probe_hit)),
                 ("게시 후 probe 검색 top1 답변", rate(&g.probe_answer)),
                 ("지연 p50 (초안+게시+probe)", ms(g.p50_ms)),
-                (
-                    "LLM이 경로를 정한 비율 (판단 모델이 불확실해 리뷰)",
-                    rate(&g.llm_decided),
-                ),
             ];
             for (name, value) in lines {
                 let _ = writeln!(out, "| {name} | {value} |");

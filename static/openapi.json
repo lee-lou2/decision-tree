@@ -35,7 +35,7 @@
         }
       },
       "Forbidden": {
-        "description": "The credential is an API key, and this endpoint needs a login session (`forbidden`). Settings, key management, model probes and the seed reset are for the operator.",
+        "description": "The credential is an API key, and this endpoint needs a login session (`forbidden`). Settings, key management and the seed reset are for the operator.",
         "content": {
           "application/json": {
             "schema": {
@@ -488,41 +488,6 @@
           "decision_model": {
             "type": "string",
             "description": "Optional decision model id. Empty uses the default (`d1.3-ultra`)."
-          },
-          "llm_base_url": {
-            "type": "string",
-            "description": "Saved, not used by search or ingest."
-          },
-          "llm_token_set": {
-            "type": "boolean"
-          },
-          "llm_token_hint": {
-            "type": "string"
-          },
-          "llm_model": {
-            "type": "string",
-            "description": "Saved, not used by search or ingest."
-          },
-          "llm_reasoning_effort": {
-            "type": "string",
-            "description": "Saved, not used by search or ingest."
-          }
-        }
-      },
-      "ModelInfo": {
-        "type": "object",
-        "required": [
-          "name"
-        ],
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "description": {
-            "type": "string"
-          },
-          "release_date": {
-            "type": "string"
           }
         }
       },
@@ -1060,80 +1025,6 @@
         }
       }
     },
-    "/api/llm/models": {
-      "post": {
-        "summary": "Probe LLM model list (no persistence)",
-        "description": "Uses explicit base_url/token, else saved llm.*. Does not fall back to the decision API key. OpenAI `data[].id` and System One `models[].name` are both accepted. Missing credentials -> 400. Wrong key -> 502 upstream_error. Empty list is empty.",
-        "responses": {
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "models": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/ModelInfo"
-                      }
-                    },
-                    "base_url": {
-                      "type": "string"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "502": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "base_url": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "token": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      }
-    },
     "/api/openapi.json": {
       "get": {
         "summary": "This document",
@@ -1615,24 +1506,6 @@
                     "type": "string",
                     "maxLength": 120,
                     "description": "Optional decision model id. Empty resets to the default (`d1.3-ultra`)."
-                  },
-                  "llm_base_url": {
-                    "type": "string",
-                    "maxLength": 200,
-                    "description": "Saved, not used by search or ingest."
-                  },
-                  "llm_token": {
-                    "type": "string"
-                  },
-                  "llm_model": {
-                    "type": "string",
-                    "maxLength": 120,
-                    "description": "Saved, not used by search or ingest."
-                  },
-                  "llm_reasoning_effort": {
-                    "type": "string",
-                    "maxLength": 16,
-                    "description": "Letters, digits, `-` or `_`. Saved, not used by search or ingest."
                   },
                   "server_key": {
                     "type": "string"
