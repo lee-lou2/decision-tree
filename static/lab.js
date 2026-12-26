@@ -973,13 +973,12 @@ function showSetError(msg) {
   el.classList.toggle("hidden", !msg);
 }
 
-// --- onboarding wizard: login password → decision API key → optional LLM/brand ---
+// --- onboarding wizard: login password → decision API key → optional brand ---
 const onboard = {
   step: 0,
   steps: [],
   generatedKey: "",
-  data: { serverKey: "", decisionKey: "", baseUrl: "", token: "", model: "", siteName: "", siteDesc: "", siteLogo: "" },
-  models: [],
+  data: { serverKey: "", decisionKey: "", siteName: "", siteDesc: "", siteLogo: "" },
 };
 
 function buildOnboardSteps(status) {
@@ -1049,18 +1048,11 @@ function renderOnboard() {
     $("obTitle").textContent = "Optional settings";
     $("obDesc").textContent = "You can skip this and change it later in Settings.";
     body.innerHTML =
-      fieldHtml({ id: "obBaseUrl", label: "LLM base URL (optional, not used by search or ingest)", placeholder: "https://api.openai.com/v1", value: onboard.data.baseUrl }) +
-      fieldHtml({ id: "obToken", label: "LLM token (optional)", type: "password", placeholder: "not used by search or ingest", value: onboard.data.token }) +
-      `<div class="field"><label for="obModel">Model (optional)</label>` +
-      `<div class="row" style="margin-top:0"><select id="obModel" style="flex:1"></select>` +
-      `<button id="obFetchModels" type="button" class="ghost">Fetch</button></div>` +
-      `<div class="hint">Loads the LLM model list from the base URL and token. Failures leave the list empty.</div></div>` +
       fieldHtml({ id: "obSiteName", label: "Site name (optional)", placeholder: "decision-tree", value: onboard.data.siteName }) +
       fieldHtml({ id: "obSiteDesc", label: "Description (optional)", placeholder: "One-line intro", value: onboard.data.siteDesc });
-    $("obFetchModels").onclick = () => fetchModelsInto($("obModel"), $("obBaseUrl").value.trim(), $("obToken").value.trim());
   }
   bindOnboardEnter();
-  const focus = body.querySelector("input, select");
+  const focus = body.querySelector("input");
   focus?.focus();
 }
 
@@ -1069,47 +1061,8 @@ function collectOnboard() {
   if (kind === "access") onboard.data.serverKey = $("obServerKey").value.trim();
   if (kind === "decision") onboard.data.decisionKey = $("obDecisionKey").value.trim();
   if (kind === "optional") {
-    onboard.data.baseUrl = $("obBaseUrl").value.trim();
-    onboard.data.token = $("obToken").value.trim();
-    onboard.data.model = $("obModel").value;
     onboard.data.siteName = $("obSiteName").value.trim();
     onboard.data.siteDesc = $("obSiteDesc").value.trim();
-  }
-}
-
-function showModelError(msg) {
-  ($("settings").classList.contains("hidden") ? showObError : showSetError)(msg);
-}
-
-async function fetchModelsInto(select, baseUrl, token, selected) {
-  select.innerHTML = "";
-  if (!baseUrl) {
-    showModelError("Enter an LLM base URL, then fetch.");
-    return;
-  }
-  select.innerHTML = `<option value="">Loading…</option>`;
-  try {
-    const d = await api("/api/llm/models", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ base_url: baseUrl, token: token || null }),
-    });
-    const models = d.models || [];
-    if (!models.length) {
-      select.innerHTML = "";
-      showModelError("Model list is empty. Check the URL and token.");
-      return;
-    }
-    select.innerHTML = models.map((m) =>
-      `<option value="${esc(m.name)}">${esc(m.name)}${m.description ? ` — ${esc(m.description)}` : ""}</option>`
-    ).join("");
-    if (selected && ![...select.options].some((o) => o.value === selected)) {
-      select.insertAdjacentHTML("afterbegin", `<option value="${esc(selected)}">${esc(selected)}</option>`);
-    }
-    if (selected) select.value = selected;
-  } catch (e) {
-    select.innerHTML = "";
-    showModelError(e.message === "__login_required__" ? "login required" : `model list failed: ${e.message}`);
   }
 }
 
@@ -1171,9 +1124,6 @@ async function submitOnboard() {
     }
     // optional step
     const patch = {};
-    if (onboard.data.baseUrl) patch.llm_base_url = onboard.data.baseUrl;
-    if (onboard.data.token) patch.llm_token = onboard.data.token;
-    if (onboard.data.model) patch.llm_model = onboard.data.model;
     if (onboard.data.siteName) patch.site_name = onboard.data.siteName;
     if (onboard.data.siteDesc) patch.site_description = onboard.data.siteDesc;
     if (Object.keys(patch).length) {
@@ -1265,15 +1215,6 @@ async function askLogin(site) {
 // --- settings modal ---
 const settingsUI = { tab: "site", data: null };
 
-// Thinking levels an LLM can be asked for. Saved only: search and ingest call no LLM.
-const EFFORT_LEVELS = ["", "minimal", "low", "medium", "high", "xhigh", "max"];
-function effortOptions(current) {
-  const levels = EFFORT_LEVELS.includes(current) ? EFFORT_LEVELS : [...EFFORT_LEVELS, current];
-  return levels
-    .map((v) => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${v ? esc(v) : "default"}</option>`)
-    .join("");
-}
-
 function renderSettings() {
   const d = settingsUI.data || {};
   document.querySelectorAll("#settings .tabs button").forEach((b) =>
@@ -1316,28 +1257,7 @@ function renderSettings() {
         id: "setDecisionModel", label: "Decision model (optional)",
         placeholder: "d1.3-ultra", value: d.decision_model || "",
         hint: "Leave blank for the default model (d1.3-ultra).",
-      }) +
-      fieldHtml({ id: "setBaseUrl", label: "LLM base URL", placeholder: "https://api.openai.com/v1", value: d.llm_base_url || "" }) +
-      fieldHtml({
-        id: "setToken", label: `LLM token${d.llm_token_set ? ` · saved ${esc(d.llm_token_hint || "")}` : ""}`,
-        type: "password", placeholder: d.llm_token_set ? "(enter only to change)" : "optional",
-        hint: "Optional, and not used by search or ingest: the decision model does all of it.",
-      }) +
-      `<div class="field"><label for="setModel">LLM model</label>` +
-      `<div class="row" style="margin-top:0"><select id="setModel" style="flex:1"></select>` +
-      `<button id="setFetchModels" type="button" class="ghost">Fetch</button></div>` +
-      `<div class="hint">A failed fetch clears the list. Only fetched models can be selected.</div></div>` +
-      `<div class="field"><label for="setEffort">LLM reasoning effort</label>` +
-      `<select id="setEffort">${effortOptions(d.llm_reasoning_effort || "")}</select>` +
-      `<div class="hint">Not used by search or ingest.</div></div>`;
-    const fetchNow = () => fetchModelsInto(
-      $("setModel"),
-      $("setBaseUrl").value.trim(),
-      $("setToken").value.trim(),
-      d.llm_model || "",
-    );
-    $("setFetchModels").onclick = fetchNow;
-    if (d.llm_base_url && d.llm_token_set) fetchNow();
+      });
   } else {
     // Server tab: login password + integration API keys.
     body.innerHTML =
@@ -1445,10 +1365,6 @@ async function saveSettings() {
       if (decisionKey) patch.decision_api_key = decisionKey;
       patch.decision_base_url = $("setDecisionBaseUrl").value.trim();
       patch.decision_model = $("setDecisionModel").value.trim();
-      patch.llm_base_url = $("setBaseUrl").value.trim();
-      if ($("setToken").value.trim()) patch.llm_token = $("setToken").value.trim();
-      if ($("setModel").value) patch.llm_model = $("setModel").value;
-      patch.llm_reasoning_effort = $("setEffort").value;
     } else {
       const v = $("setServerKey")?.value.trim() || "";
       if (v) patch.server_key = v;

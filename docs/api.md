@@ -54,10 +54,9 @@ together with a session token. It fails with 400 if a password already exists. T
   Use these for apps and scripts, not the login password. Revoke with `DELETE /api/keys/{id}`
   and list them with `GET /api/keys`.
 - A key is for the data endpoints (`/api/run`, `/api/run/stream`, `/api/items`, `/api/tree`,
-  `/api/health`, `/api/seed/stats`). Settings, key management, `POST /api/llm/models` and
-  `POST /api/seed` belong to the operator and need a login session: with a key they return
-  403 `forbidden`. A key that could mint keys or rotate the password would outlive its
-  own revocation.
+  `/api/health`, `/api/seed/stats`). Settings, key management and `POST /api/seed` belong to
+  the operator and need a login session: with a key they return 403 `forbidden`. A key that
+  could mint keys or rotate the password would outlive its own revocation.
 - After 5 wrong passwords in a row, `POST /api/auth/login` makes the next attempts wait
   1 s, 2 s, 4 s … up to 60 s and answers `429` with `Retry-After`, even for the right
   password. A good login clears it, and so does a quiet quarter hour. Sessions already issued
@@ -295,16 +294,11 @@ Settings and keys need a login session; an API key gets 403.
 | `decision_api_key` | Required. Search, ingest, and ranking use it. `""` clears it; runs then return 400 and `evaluator` becomes `unconfigured` |
 | `decision_base_url` | Optional System One base URL (≤ 200 chars, `http(s)://`). `""` uses the default (`https://api.liquid.ai/decisions`) |
 | `decision_model` | Optional decision model id (≤ 120 chars). `""` uses the default (`d1.3-ultra`) |
-| `llm_base_url` / `llm_token` / `llm_model` | Optional, and **not used by search or ingest**: the decision model routes, ranks and files, and no saved LLM is called. Saved for `POST /api/llm/models` |
-| `llm_reasoning_effort` | Optional, ≤ 16 characters of letters, digits, `-` or `_`. Not used by search or ingest |
 | `server_key` | Login password, ≥ 6 characters; `""` turns login off (open mode). Stored as an Argon2id hash; a hash from before 0.9 is replaced at the next login |
 
-In the UI, decision-model and LLM settings live under **Settings → Models**. The login password and
+In the UI, decision-model settings live under **Settings → Models**. The login password and
 integration API keys live under **Settings → Server**. Changing the page root does not
 create a second settings store.
-
-`POST /api/llm/models` probes `{base}/v1/models` then `{base}/models` with the supplied or
-stored LLM credentials and saves nothing. The decision API key is never used for this.
 
 ## `POST /api/seed` — destructive
 

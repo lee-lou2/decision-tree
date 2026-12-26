@@ -471,10 +471,6 @@ impl Store {
             decision_api_key: decrypted("decision.api_key")?,
             decision_base_url: get("decision.base_url")?,
             decision_model: get("decision.model")?,
-            llm_base_url: get("llm.base_url")?,
-            llm_token: decrypted("llm.token")?,
-            llm_model: get("llm.model")?,
-            llm_reasoning_effort: get("llm.reasoning_effort")?,
         })
     }
 
@@ -896,6 +892,36 @@ mod tests {
             .expect("a missing seed is an error")
             .to_string();
         assert!(error.contains("missing.json"), "{error}");
+    }
+
+    #[test]
+    fn load_settings_ignores_legacy_llm_rows() {
+        let (_dir, store) = open_fixture();
+        // Existing databases from <= 0.12.0 may still hold llm.* rows in app_settings,
+        // including an encrypted token whose key material might no longer be used.
+        store
+            .setting_set("llm.base_url", "https://api.openai.com/v1")
+            .unwrap();
+        store
+            .setting_set("llm.token", "v2:not-valid-base64!")
+            .unwrap();
+        store.setting_set("llm.model", "gpt-4o-mini").unwrap();
+        store.setting_set("llm.reasoning_effort", "high").unwrap();
+        store.setting_set("site.name", "ops-kb").unwrap();
+        store
+            .setting_set("decision.base_url", "https://api.liquid.ai/decisions")
+            .unwrap();
+        store.setting_set("decision.model", "d1.3-ultra").unwrap();
+
+        let settings = store
+            .load_settings()
+            .expect("legacy llm.* rows must not break load_settings");
+        assert_eq!(settings.site_name, "ops-kb");
+        assert_eq!(
+            settings.decision_base_url,
+            "https://api.liquid.ai/decisions"
+        );
+        assert_eq!(settings.decision_model, "d1.3-ultra");
     }
 }
 

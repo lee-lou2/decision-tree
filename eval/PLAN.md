@@ -17,7 +17,7 @@ decision-tree가 "사람 대신 트리를 따라 내려가 지식을 찾고 저�
 
 | # | 질문 | 가설 | 보는 곳 |
 |---|---|---|---|
-| H1 | LLM 리뷰가 필요한가 | 답이 났다. 검색을 거의 바꾸지 못해 0.12에서 뺐다([AGENTS.md](../AGENTS.md)의 "What was measured and not kept"). 이제 두 라우터의 결과가 같아야 한다 | `decision` vs `decision_llm` 셀 비교 |
+| H1 | LLM 리뷰가 필요한가 | 답이 났다. 검색을 거의 바꾸지 못해 0.12에서 뺐고([AGENTS.md](../AGENTS.md)의 "What was measured and not kept"), LLM 설정·라우터 분기도 제거했다 | 0.11/0.12 기록표 |
 | H2 | 트리 깊이가 정확도·비용에 어떤 영향을 주나 | 깊을수록 분기와 오류 누적이 늘고, 얕고 넓을수록 한 단계 선택지가 많아 헷갈린다 | variant별 E2E·라우팅, 깊이별 경로 일치율, 판단 호출 수 |
 | H3 | 카테고리 아이템이 아주 많거나 아주 적으면 랭킹·보류가 버티나 | 후보가 32개를 넘어 배치가 나뉘면 top1 정확도와 지연이 나빠진다. 후보가 1개뿐이면 그 아이템이 답이 아닐 때 보류해야 하는데 억지로 답할 수 있다 | pool 구간별 Hit@1(라우팅이 맞았을 때), 대용량 리프·큰 서브트리 케이스, `sparse` 셀의 dropped 케이스 E2E·오답변율, 지연 |
 | H4 | 하위 카테고리(가상 루트·시작 노드)에서 검색·저장이 맞게 동작하나 | 가상 루트는 범위를 좁혀 정확도를 올리고, 범위 밖 요청은 null로 거절한다. 시작 노드는 거절할 수 없어 랭킹 보류에 기댄다 | entry별 분석, 같은 group의 forest/root 짝 비교, 루트 밖 케이스 |
@@ -30,7 +30,7 @@ decision-tree가 "사람 대신 트리를 따라 내려가 지식을 찾고 저�
 
 | 축 | 수준 | 기본 |
 |---|---|---|
-| 라우터 | `decision`, `decision_llm` | 둘 다 |
+| 라우터 | `decision` | `decision` |
 | 트리 변형 | `deep`(7) · `standard`(4) · `shallow`(2) · `flat`(1) · `sparse`(4, 리프당 1개) | 전부 |
 | 스위트 | search · ingest · contract | 전부 |
 | 진입점 | forest · 가상 루트(`root_node`) · 시작 노드(`start_node`) | 케이스에 포함 |
@@ -49,7 +49,7 @@ decision-tree가 "사람 대신 트리를 따라 내려가 지식을 찾고 저�
 ```bash
 cargo run --release --example eval -- validate --strict
 cargo run --release --example eval -- stats --out eval/golden/STATS.md
-cargo run --release --example eval -- run --mock oracle --router both --variant all
+cargo run --release --example eval -- run --mock oracle --variant all
 ```
 
 통과 기준: 검증 오류·경고 0, oracle 실행에서 모든 셀 라우팅 100%·저장 100%·계약 100%.
@@ -58,7 +58,6 @@ cargo run --release --example eval -- run --mock oracle --router both --variant 
 
 ```bash
 cargo run --release --example eval -- run --router decision --sample 60 --note "smoke"
-cargo run --release --example eval -- run --router decision_llm --sample 60 --note "smoke"
 ```
 
 확인: 실행 오류 0, p95 지연, **판단 호출/건**. 이 값으로 전체 실행 비용을 추정한다(6절).
@@ -66,15 +65,15 @@ cargo run --release --example eval -- run --router decision_llm --sample 60 --no
 ### 2단계 — 기준선
 
 ```bash
-cargo run --release --example eval -- run --router both --variant all --note "baseline"
+cargo run --release --example eval -- run --variant all --note "baseline"
 ```
 
-10개 셀 전체(2 라우터 × 5 변형). 이 실행을 기준선으로 [results/README.md](results/README.md)의 기준선 표에 적는다.
+5개 셀 전체(5 변형). 이 실행을 기준선으로 [results/README.md](results/README.md)의 기준선 표에 적는다.
 
 ### 3단계 — 안정성
 
 ```bash
-cargo run --release --example eval -- run --router both --sample 120 --repeat 3 --note "stability"
+cargo run --release --example eval -- run --sample 120 --repeat 3 --note "stability"
 ```
 
 같은 착지·같은 top1 비율이 잡음 바닥이다. 이후 비교에서 이보다 작은 차이는 변화로 보지 않는다.
@@ -92,7 +91,7 @@ cargo run --release --example eval -- run --router both --sample 120 --repeat 3 
 `src/engine.rs`, `src/decision.rs`, 분류 트리 설명을 바꾸는 변경마다:
 
 ```bash
-cargo run --release --example eval -- run --router both --split test --note "PR #N"
+cargo run --release --example eval -- run --split test --note "PR #N"
 cargo run --release --example eval -- compare eval/results/runs/<기준선> eval/results/runs/<이번 실행>
 ```
 
@@ -116,17 +115,17 @@ cargo run --release --example eval -- compare eval/results/runs/<기준선> eval
 
 ### 5.3 절대 목표
 
-`standard` 변형 기준. 실행 간 노이즈는 ±1%p다. 0.12부터 두 라우터는 같은 서버이므로 `decision` 열만 본다.
+`standard` 변형 기준. 실행 간 노이즈는 ±1%p다.
 목표는 2단계 비교를 넣기 전에 정했다. 0.12의 `standard` 검색은 개발 질의 303건에서 97.4%라 E2E 목표에 조금 못 미친다
 (틀린 8건 가운데 5건이 답이 있는데 보류한 것). 답이 자주 빠지는 `sparse`는 같은 비교에서 92.1%에서 96.4%로 올랐다.
 
-| 지표 | `decision` 목표 | `decision_llm` 목표 |
-|---|---:|---:|
-| E2E 정답률 | **>= 98.0%** | **>= 98.2%** |
-| 라우팅 정확도 | **>= 96.0%** | **>= 96.5%** |
-| Hit@1 | **>= 98.0%** | **>= 98.0%** |
-| 저장 정확도 | **>= 95.0%** | **>= 98.0%** |
-| 실행 오류율 | **0%** | **0%** |
+| 지표 | `decision` 목표 |
+|---|---:|
+| E2E 정답률 | **>= 98.0%** |
+| 라우팅 정확도 | **>= 96.0%** |
+| Hit@1 | **>= 98.0%** |
+| 저장 정확도 | **>= 95.0%** |
+| 실행 오류율 | **0%** |
 
 ## 6. 비용과 시간
 

@@ -20,14 +20,12 @@ use tokio::sync::{Semaphore, mpsc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Router {
     Decision,
-    DecisionLlm,
 }
 
 impl Router {
     pub fn name(self) -> &'static str {
         match self {
             Router::Decision => "decision",
-            Router::DecisionLlm => "decision_llm",
         }
     }
 }
@@ -84,11 +82,6 @@ pub struct Credentials {
     pub decision_key: String,
     pub decision_base: String,
     pub decision_model: String,
-    pub llm_base: String,
-    pub llm_token: String,
-    pub llm_model: String,
-    /// The saved thinking level.
-    pub llm_effort: String,
     pub source: String,
 }
 
@@ -111,24 +104,11 @@ impl Credentials {
             ]),
             decision_base: env_first(&["DECISION_EVAL_BASE_URL", "DECISION_TREE_INIT_BASE_URL"]),
             decision_model: env_first(&["DECISION_EVAL_MODEL", "DECISION_TREE_INIT_MODEL"]),
-            llm_base: env_first(&[
-                "DECISION_EVAL_LLM_BASE_URL",
-                "DECISION_TREE_INIT_LLM_BASE_URL",
-            ])
-            .trim_end_matches('/')
-            .to_string(),
-            llm_token: env_first(&["DECISION_EVAL_LLM_TOKEN", "DECISION_TREE_INIT_LLM_TOKEN"]),
-            llm_model: env_first(&["DECISION_EVAL_LLM_MODEL", "DECISION_TREE_INIT_LLM_MODEL"]),
-            llm_effort: env_first(&[
-                "DECISION_EVAL_LLM_EFFORT",
-                "DECISION_TREE_INIT_LLM_REASONING_EFFORT",
-            ])
-            .to_ascii_lowercase(),
             source: "env".into(),
         }
     }
 
-    /// Read the decision key and LLM settings a local server saved through the UI.
+    /// Read the decision settings a local server saved through the UI.
     /// Opens the database read-only and needs the `.decision-tree.key`/`.decision-tree.salt`
     /// files beside it (or `DECISION_TREE_SECRET_KEY*`). Call before any thread starts:
     /// decryption reads `DECISION_TREE_DB`.
@@ -180,61 +160,24 @@ impl Credentials {
         if !decision_model.trim().is_empty() {
             creds.decision_model = decision_model.trim().to_string();
         }
-        let base = get("llm.base_url");
-        let token = secret("llm.token")?;
-        let model = get("llm.model");
-        if !base.is_empty() && !token.is_empty() && !model.is_empty() {
-            creds.llm_base = base.trim_end_matches('/').to_string();
-            creds.llm_token = token;
-            creds.llm_model = model;
-            creds.llm_effort = get("llm.reasoning_effort").trim().to_ascii_lowercase();
-        }
         creds.source = "db".into();
         Ok(creds)
     }
 
-    pub fn llm_ready(&self) -> bool {
-        !self.llm_base.is_empty() && !self.llm_token.is_empty() && !self.llm_model.is_empty()
-    }
-
-    pub fn decision_config(&self, router: Router) -> DecisionConfig {
-        let llm = router == Router::DecisionLlm;
+    pub fn decision_config(&self) -> DecisionConfig {
         DecisionConfig {
             key: Some(self.decision_key.clone()).filter(|key| !key.is_empty()),
             base_url: self.decision_base.clone(),
             model: self.decision_model.clone(),
-            llm_base_url: if llm {
-                self.llm_base.clone()
-            } else {
-                String::new()
-            },
-            llm_token: if llm {
-                Some(self.llm_token.clone()).filter(|token| !token.is_empty())
-            } else {
-                None
-            },
-            llm_model: if llm {
-                self.llm_model.clone()
-            } else {
-                String::new()
-            },
-            llm_reasoning_effort: if llm {
-                self.llm_effort.clone()
-            } else {
-                String::new()
-            },
         }
     }
 
     /// Model names for the run record, which is committed: no secrets, no private address.
-    pub fn describe(&self, router: Router) -> Value {
-        let (_, base, model) = self.decision_config(router).normalized();
+    pub fn describe(&self) -> Value {
+        let (_, base, model) = self.decision_config().normalized();
         json!({
             "decision_model": model,
             "decision_base_url": recorded_base(&base),
-            "llm_model": if router == Router::DecisionLlm { Some(self.llm_model.clone()) } else { None },
-            "llm_reasoning_effort": if router == Router::DecisionLlm { Some(self.llm_effort.clone()) } else { None },
-            "llm_base_url": if router == Router::DecisionLlm { Some(recorded_base(&self.llm_base)) } else { None },
             "credentials": self.source,
         })
     }
@@ -285,8 +228,6 @@ pub struct SearchOut {
     pub trace_score: Option<f64>,
     /// Decision-model routing rounds (one evaluator call each).
     pub beam_rounds: usize,
-    /// LLM routing calls.
-    pub llm_calls: usize,
     /// Active items ranked in the landed subtree.
     pub pool: Option<usize>,
     pub ms: u64,
@@ -303,12 +244,10 @@ pub struct SearchOut {
 /// What one run paid, read off its `usage` events. Zero on records made before
 /// the engine reported usage.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Cost {
     pub decision_calls: usize,
     pub decision_in: u64,
-    pub llm_calls: usize,
-    pub llm_in: u64,
-    pub llm_out: u64,
 }
 
 impl Cost {
@@ -316,9 +255,6 @@ impl Cost {
         Cost {
             decision_calls: self.decision_calls + other.decision_calls,
             decision_in: self.decision_in + other.decision_in,
-            llm_calls: self.llm_calls + other.llm_calls,
-            llm_in: self.llm_in + other.llm_in,
-            llm_out: self.llm_out + other.llm_out,
         }
     }
 }
@@ -336,7 +272,6 @@ pub struct IngestStep {
     pub updated: bool,
     pub duplicate_ids: Vec<String>,
     pub beam_rounds: usize,
-    pub llm_calls: usize,
     pub ms: u64,
     #[serde(default)]
     pub cost: Cost,
@@ -430,7 +365,6 @@ pub fn facets(kb: &Kb, case: &Case, resolved: &Resolved) -> BTreeMap<String, Str
 #[derive(Default)]
 struct Events {
     beam_rounds: usize,
-    llm_calls: usize,
     pool: Option<usize>,
     /// When the last answered step of the route came in.
     routed: Option<Instant>,
@@ -442,11 +376,8 @@ async fn collect(mut rx: mpsc::Receiver<Value>) -> Events {
     while let Some(value) = rx.recv().await {
         match value["type"].as_str() {
             Some("descent_step") if value["status"] == "asking" => {
-                // Beam rounds carry a run id; LLM routing notes do not.
                 if value.get("run_id").is_some() {
                     events.beam_rounds += 1;
-                } else {
-                    events.llm_calls += 1;
                 }
             }
             Some("retrieval_completed") => {
@@ -454,15 +385,8 @@ async fn collect(mut rx: mpsc::Receiver<Value>) -> Events {
             }
             Some("descent_step") => events.routed = Some(Instant::now()),
             Some("usage") => {
-                let tokens = |key: &str| value[key].as_u64().unwrap_or(0);
-                if value["source"] == "llm" {
-                    events.cost.llm_calls += value["calls"].as_u64().unwrap_or(1) as usize;
-                    events.cost.llm_in += tokens("input_tokens");
-                    events.cost.llm_out += tokens("output_tokens");
-                } else {
-                    events.cost.decision_calls += 1;
-                    events.cost.decision_in += tokens("input_tokens");
-                }
+                events.cost.decision_calls += 1;
+                events.cost.decision_in += value["input_tokens"].as_u64().unwrap_or(0);
             }
             _ => {}
         }
@@ -564,7 +488,6 @@ async fn search(
     let (result, events, ms, route_ms) = call(state, request, timeout).await;
     let mut out = SearchOut {
         beam_rounds: events.beam_rounds,
-        llm_calls: events.llm_calls,
         pool: events.pool,
         ms,
         route_ms,
@@ -610,7 +533,6 @@ async fn ingest_step(state: &AppState, request: RunRequest, timeout: Duration) -
     let (result, events, ms, _) = call(state, request, timeout).await;
     let mut out = IngestStep {
         beam_rounds: events.beam_rounds,
-        llm_calls: events.llm_calls,
         ms,
         cost: events.cost,
         ..Default::default()
@@ -677,7 +599,7 @@ impl Engine {
         let nodes = Arc::new(RwLock::new(
             store.load_taxonomy().map_err(|e| e.to_string())?,
         ));
-        let shared = DecisionClient::with_config(settings.creds.decision_config(settings.router))
+        let shared = DecisionClient::with_config(settings.creds.decision_config())
             .map_err(|e| e.to_string())?;
         Ok(Engine {
             store,
@@ -1084,5 +1006,30 @@ mod tests {
             recorded_command(args.iter().chain(&more).map(|s| s.to_string())),
             "run --settings-db db.sqlite3 --out=x --variant deep,standard"
         );
+    }
+
+    #[test]
+    fn historical_records_with_legacy_llm_fields_still_deserialize() {
+        let legacy_cost: Cost = serde_json::from_value(json!({
+            "decision_calls": 3,
+            "decision_in": 1200,
+            "llm_calls": 1,
+            "llm_in": 500,
+            "llm_out": 20
+        }))
+        .unwrap();
+        assert_eq!(legacy_cost.decision_calls, 3);
+        assert_eq!(legacy_cost.decision_in, 1200);
+
+        let older_cost: Cost = serde_json::from_value(json!({
+            "jev_calls": 2,
+            "jev_in": 900,
+            "llm_calls": 0,
+            "llm_in": 0,
+            "llm_out": 0
+        }))
+        .unwrap();
+        assert_eq!(older_cost.decision_calls, 0);
+        assert_eq!(older_cost.decision_in, 0);
     }
 }

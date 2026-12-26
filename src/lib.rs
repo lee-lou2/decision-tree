@@ -85,18 +85,6 @@ pub fn seed_settings_from_env(store: &Store) {
     if let Ok(v) = env::var("DECISION_TREE_INIT_MODEL") {
         seed_plain("decision.model", v);
     }
-    if let Ok(v) = env::var("DECISION_TREE_INIT_LLM_BASE_URL") {
-        seed_plain("llm.base_url", v.trim().trim_end_matches('/').to_string());
-    }
-    if let Ok(v) = env::var("DECISION_TREE_INIT_LLM_TOKEN") {
-        seed_secret("llm.token", v);
-    }
-    if let Ok(v) = env::var("DECISION_TREE_INIT_LLM_MODEL") {
-        seed_plain("llm.model", v);
-    }
-    if let Ok(v) = env::var("DECISION_TREE_INIT_LLM_REASONING_EFFORT") {
-        seed_plain("llm.reasoning_effort", v.trim().to_ascii_lowercase());
-    }
     if let Ok(v) = env::var("DECISION_TREE_INIT_SERVER_KEY") {
         let v = v.trim().to_string();
         if v.chars().count() >= crate::secret::PASSWORD_MIN_CHARS

@@ -86,16 +86,9 @@ pub struct Score {
     pub pool: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_calls: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub llm_calls: Option<usize>,
     /// Billed evaluator input tokens, when the run reported usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_in: Option<u64>,
-    /// LLM prompt plus completion tokens, when the run reported usage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub llm_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub llm_decided: Option<bool>,
 }
 
 /// Measured calls when the run reported usage; otherwise the old estimate
@@ -108,12 +101,8 @@ fn decision_calls(cost: &crate::exec::Cost, estimate: usize) -> usize {
     }
 }
 
-fn measured(cost: &crate::exec::Cost) -> (Option<u64>, Option<u64>) {
-    if cost.decision_calls == 0 && cost.llm_calls == 0 {
-        (None, None)
-    } else {
-        (Some(cost.decision_in), Some(cost.llm_in + cost.llm_out))
-    }
+fn measured(cost: &crate::exec::Cost) -> Option<u64> {
+    (cost.decision_calls > 0).then_some(cost.decision_in)
 }
 
 struct Route {
@@ -219,7 +208,7 @@ fn ndcg(grades: &BTreeMap<String, u8>, returned: &[String]) -> f64 {
 
 fn score_search(kb: &Kb, variant: &Variant, record: &Record, out: &SearchOut) -> Score {
     let expected = &record.expected;
-    let (decision_in, llm_tokens) = measured(&out.cost);
+    let decision_in = measured(&out.cost);
     let mut score = Score {
         ms: out.ms,
         route_ms: out.route_ms,
@@ -228,10 +217,7 @@ fn score_search(kb: &Kb, variant: &Variant, record: &Record, out: &SearchOut) ->
             &out.cost,
             out.beam_rounds + out.pool.unwrap_or(0).div_ceil(32),
         )),
-        llm_calls: Some(out.llm_calls),
         decision_in,
-        llm_tokens,
-        llm_decided: (record.router == "decision_llm").then_some(out.router == "llm"),
         ..Default::default()
     };
     if let Some(error) = &out.error {
@@ -322,20 +308,12 @@ fn score_ingest(kb: &Kb, variant: &Variant, record: &Record) -> Score {
         .cost
         .add(ingest.publish.as_ref().map(|p| p.cost).unwrap_or_default())
         .add(ingest.probe.as_ref().map(|p| p.cost).unwrap_or_default());
-    let (decision_in, llm_tokens) = measured(&cost);
+    let decision_in = measured(&cost);
     let mut score = Score {
         ms: ingest.ms,
         route_ms: Some(draft.ms),
         decision_calls: Some(decision_calls(&cost, rounds + ranked)),
         decision_in,
-        llm_tokens,
-        llm_calls: Some(
-            draft.llm_calls
-                + ingest.publish.as_ref().map(|p| p.llm_calls).unwrap_or(0)
-                + ingest.probe.as_ref().map(|p| p.llm_calls).unwrap_or(0),
-        ),
-        llm_decided: (record.router == "decision_llm" && draft.error.is_none())
-            .then_some(draft.router == "llm"),
         ..Default::default()
     };
     let routed = route(kb, variant, expected, draft.category.as_deref());
@@ -591,14 +569,9 @@ pub struct SearchSummary {
     pub mean_route_ms: Option<f64>,
     pub mean_pool: Option<f64>,
     pub mean_decision_calls: Option<f64>,
-    pub mean_llm_calls: Option<f64>,
     /// Mean billed evaluator input tokens per case (runs that report usage).
     #[serde(default)]
     pub mean_decision_in: Option<f64>,
-    /// Mean LLM tokens (prompt + completion) per case.
-    #[serde(default)]
-    pub mean_llm_tokens: Option<f64>,
-    pub llm_decided: Metric,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -619,7 +592,6 @@ pub struct IngestSummary {
     pub probe_hit: Metric,
     pub probe_answer: Metric,
     pub p50_ms: Option<u64>,
-    pub llm_decided: Metric,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -870,25 +842,12 @@ pub fn summarize(router: &str, variant: &str, records: &[Record]) -> CellSummary
             .filter_map(|r| r.score.decision_calls.map(|v| v as f64)),
     )
     .value;
-    s.mean_llm_calls = Metric::mean(
-        search
-            .iter()
-            .filter_map(|r| r.score.llm_calls.map(|v| v as f64)),
-    )
-    .value;
     s.mean_decision_in = Metric::mean(
         search
             .iter()
             .filter_map(|r| r.score.decision_in.map(|v| v as f64)),
     )
     .value;
-    s.mean_llm_tokens = Metric::mean(
-        search
-            .iter()
-            .filter_map(|r| r.score.llm_tokens.map(|v| v as f64)),
-    )
-    .value;
-    s.llm_decided = Metric::rate(search.iter().filter_map(|r| r.score.llm_decided));
 
     // Level accuracy on forest cases: top k levels of the landed path match the gold path.
     let forest: Vec<&&Record> = search
@@ -1061,7 +1020,6 @@ pub fn summarize(router: &str, variant: &str, records: &[Record]) -> CellSummary
     g.probe_answer = Metric::rate(ingest.iter().filter_map(|r| r.score.probe_answer_ok));
     let ms: Vec<u64> = ingest.iter().map(|r| r.score.ms).collect();
     g.p50_ms = percentile(&ms, 50.0);
-    g.llm_decided = Metric::rate(ingest.iter().filter_map(|r| r.score.llm_decided));
 
     // Contract
     cell.contract.n = contract.len();

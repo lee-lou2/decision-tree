@@ -9,7 +9,7 @@ and the impact.
 - Login passwords: Argon2id (`v2:`, PHC string with its own random salt). Hashes written
   before 0.9 were salted SHA-256 (`v1:`); they still verify and are replaced at the next login.
   Five wrong passwords in a row start a backoff (1 s doubling to 60 s).
-- Decision API keys and LLM tokens: AES-256-GCM at rest. The key material lives **outside**
+- Decision API keys: AES-256-GCM at rest. The key material lives **outside**
   the database (`DECISION_TREE_SECRET_KEY_FILE`, `DECISION_TREE_SECRET_KEY`, or a `0600` sibling
   `.decision-tree.key`), so a database dump alone is not enough.
 - Session tokens and integration API keys: SHA-256 hashes only. An API key reaches the data

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release --example eval -- validate
-//! cargo run --release --example eval -- run --router both --variant all
+//! cargo run --release --example eval -- run --variant all
 //! ```
 //!
 //! See `eval/README.md` for the workflow and `eval/METHOD.md` for the metrics.
@@ -111,9 +111,7 @@ commands
                                     paired comparison of two cells
 
 run options
-  --router decision|decision_llm|both
-                                    decision_llm saves LLM settings on the same server; it calls
-                                    no LLM, so the two should agree (default decision)
+  --router decision                 router to run (default decision)
   --variant NAME,...|all            deep, standard, shallow, flat, sparse (default standard)
   --suite search,ingest,contract    suites to run (default all)
   --split dev|test|all              case split (default all)
@@ -125,7 +123,7 @@ run options
   --timeout SECS                    per run deadline (default DECISION_TREE_RUN_TIMEOUT_SECS or 120)
   --beam-width N  --limit N         override every case
   --verify-draft-search             also search before publishing to prove drafts stay hidden
-  --settings-db PATH                read the decision key and LLM settings from a local server DB
+  --settings-db PATH                read the decision settings from a local server DB
   --mock oracle|abstain             scripted evaluator, no key: tests the harness only
   --out DIR                         results directory (default eval/results/runs/<run id>)
   --note TEXT                       free text stored with the run
@@ -138,10 +136,6 @@ credentials (never written to results)
   Decision: DECISION_EVAL_API_KEY | DECISION_TREE_INIT_API_KEY | LIQUID_API_KEY
             optional DECISION_EVAL_MODEL | DECISION_TREE_INIT_MODEL,
             DECISION_EVAL_BASE_URL | DECISION_TREE_INIT_BASE_URL
-  LLM:      DECISION_EVAL_LLM_BASE_URL | DECISION_TREE_INIT_LLM_BASE_URL,
-            DECISION_EVAL_LLM_TOKEN | DECISION_TREE_INIT_LLM_TOKEN,
-            DECISION_EVAL_LLM_MODEL | DECISION_TREE_INIT_LLM_MODEL
-            optional DECISION_EVAL_LLM_EFFORT | DECISION_TREE_INIT_LLM_REASONING_EFFORT (default low)
 
 common options
   --eval-dir DIR                    dataset root (default: eval)
@@ -368,12 +362,8 @@ fn cmd_run(args: &Args) -> Result<(), String> {
     };
     let routers = match args.get("router").unwrap_or("decision") {
         "decision" => vec![Router::Decision],
-        "decision_llm" | "llm" => vec![Router::DecisionLlm],
-        "both" => vec![Router::Decision, Router::DecisionLlm],
         other => {
-            return Err(format!(
-                "--router {other}: use decision, decision_llm, or both"
-            ));
+            return Err(format!("--router {other}: use decision"));
         }
     };
     let variants: Vec<String> = match args.list("variant").as_slice() {
@@ -390,19 +380,11 @@ fn cmd_run(args: &Args) -> Result<(), String> {
             return Err(format!("unknown variant {name}"));
         }
     }
-    if mock == Mock::Off {
-        if creds.decision_key.is_empty() {
-            return Err(
-                "no decision API key: set DECISION_EVAL_API_KEY (or LIQUID_API_KEY), pass --settings-db, or use --mock oracle"
-                    .into(),
-            );
-        }
-        if routers.contains(&Router::DecisionLlm) && !creds.llm_ready() {
-            return Err(
-                "decision_llm needs DECISION_EVAL_LLM_BASE_URL, DECISION_EVAL_LLM_TOKEN and DECISION_EVAL_LLM_MODEL (or --settings-db)"
-                    .into(),
-            );
-        }
+    if mock == Mock::Off && creds.decision_key.is_empty() {
+        return Err(
+            "no decision API key: set DECISION_EVAL_API_KEY (or LIQUID_API_KEY), pass --settings-db, or use --mock oracle"
+                .into(),
+        );
     }
     let mut selected = Vec::new();
     for case in &cases {
@@ -517,7 +499,7 @@ fn cmd_run(args: &Args) -> Result<(), String> {
         "limit": limit.map(|v| json!(v)).unwrap_or(json!("case/default")),
         "mock": mock.name(),
         "verify_draft_search": args.flag("verify-draft-search"),
-        "models": routers.iter().map(|r| (r.name().to_string(), creds.describe(*r))).collect::<BTreeMap<_, _>>(),
+        "models": routers.iter().map(|r| (r.name().to_string(), creds.describe())).collect::<BTreeMap<_, _>>(),
         "note": args.get("note").unwrap_or(""),
         "command": exec::recorded_command(std::env::args().skip(1)),
     });

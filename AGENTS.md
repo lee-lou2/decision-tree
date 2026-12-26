@@ -31,8 +31,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 # harness self-check, no key, no cost: scripted evaluator must route and file 100%
-cargo run --release --example eval -- run --mock oracle --router both --variant all
-cargo run --release --example eval -- run --eval-dir eval/large --variant full --mock oracle --router both --sample 300
+cargo run --release --example eval -- run --mock oracle --router decision --variant all
+cargo run --release --example eval -- run --eval-dir eval/large --variant full --mock oracle --router decision --sample 300
 ```
 
 Two datasets: `eval/` (golden, 219 nodes — fits one decision-model choice) and `eval/large` (1,902 nodes,
@@ -128,10 +128,9 @@ The route is **one decision-model choice** (`flat_route`):
   brings its ancestors; the menu is in tree order. A pick whose subtree did not fit the
   menu has only been seen from above, so the walk repeats inside it (the pick stays a
   candidate) — one level deeper each round, so it ends.
-- **No LLM is called.** The LLM settings are still saved, and `POST /api/llm/models` still
-  lists models, but nothing reads them on a search or an ingest. The review of unsure picks
-  that used them is gone: `settle` and `file_compare` answer the same doubt with the decision
-  model, better and faster (see the table below).
+- **No LLM is called.** The decision model routes, ranks, and files; `settle` and
+  `file_compare` answer the doubt an LLM review used to handle, better and faster (see the table
+  below).
 - **A search ranks more than the routed subtree.** The pool also holds
   - the items of the four next-best nodes when the pick was below `RESCUE_BELOW` (0.9)
     (`RESCUE_NODES`; never the pick's own ancestors or descendants, and only a runner-up's
@@ -331,7 +330,7 @@ draft with `DELETE /api/items/{id}`.
 | Descent, coarse map, the search pool, ranking, the second and last look, abstain, the filing comparison | `src/engine.rs` | HTTP handlers, UI |
 | BM25 recall indexes over the taxonomy and the items | `src/recall.rs` | `src/decision.rs` (no network here) |
 | Search result cache | `src/cache.rs` | |
-| Decision model calls, listing an LLM's models | `src/decision.rs` | Anywhere else — this is the only network call |
+| Decision model calls | `src/decision.rs` | Anywhere else — this is the only network call |
 | Routes, auth, OpenAPI serving | `src/http.rs` | `src/engine.rs` |
 | SQLite schema and queries | `src/store.rs` | |
 | Secret encryption, key hashing, sessions | `src/secret.rs` | |
@@ -388,17 +387,16 @@ Domain and product concepts belong in `data/seed.json` or bootstrap fixtures onl
    replaced at the next good login.
 4. Integrations get their own revocable API keys from `POST /api/keys`.
    Do not hand out the login password or the decision API key. A key reaches the data endpoints
-   only; settings, `/api/keys`, `/api/llm/models` and `/api/seed` need a login session and
-   answer a key with 403 (`require_admin` in `src/http.rs`). A key that could mint keys
-   would outlive its own revocation.
+   only; settings, `/api/keys` and `/api/seed` need a login session and answer a key with 403
+   (`require_admin` in `src/http.rs`). A key that could mint keys would outlive its own
+   revocation.
 5. Runtime secrets are owned by the database. `DECISION_TREE_INIT_*` and `LIQUID_API_KEY`
    fill **empty slots at boot only**.
 
-The decision API key and the LLM token are different things, and both belong with models.
-The login password and integration API keys belong with the server. The decision API key is
-required: routing, ranking and filing all post to the configured System One endpoint (default:
-Liquid AI `https://api.liquid.ai/decisions/v1/systemone`, model `d1.3-ultra`). The LLM base URL,
-token, and model list models and do nothing else.
+The decision API key belongs with models; the login password and integration API keys belong
+with the server. The decision API key is required: routing, ranking and filing all post to the
+configured System One endpoint (default: Liquid AI `https://api.liquid.ai/decisions/v1/systemone`,
+model `d1.3-ultra`).
 
 ## Deployment safety
 

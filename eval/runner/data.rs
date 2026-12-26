@@ -790,10 +790,11 @@ pub fn validate_kb(kb: &Kb, out: &mut Findings) {
         if node.description.trim().is_empty() {
             out.error(format!("node {}: empty description", node.id));
         }
-        if node.description.chars().count() > 180 {
+        if node.description.chars().count() > decision_tree::decision::MENU_DESCRIPTION_CHARS {
             out.warn(format!(
-                "node {}: description over 180 characters is clipped by the LLM router",
-                node.id
+                "node {}: description over {} characters is clipped in the menu",
+                node.id,
+                decision_tree::decision::MENU_DESCRIPTION_CHARS
             ));
         }
         if node.examples.is_empty() {
